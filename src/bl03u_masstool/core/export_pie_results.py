@@ -234,6 +234,7 @@ def export_pie_results_to_excel(pie_dialog, output_path: str | Path) -> dict:
         subset=["精确m/z", "Formula", "Name", "SMILES"], keep="first"
     ).sort_values(["精确m/z", "Name"], kind="stable")
 
+    output_path.parent.mkdir(parents=True, exist_ok=True)
     with pd.ExcelWriter(output_path, engine="openpyxl") as writer:
         export_df.to_excel(writer, index=False, sheet_name="Sheet1")
         _format_summary_sheet(writer.sheets["Sheet1"])

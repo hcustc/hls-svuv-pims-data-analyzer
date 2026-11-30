@@ -114,6 +114,8 @@ def detect_peaks_cwt(
     """Detect mass-spectrum peaks using continuous wavelet transform."""
     config = config or CwtPeakDetectionConfig()
     raw = np.asarray(list(y_data), dtype=float)
+    raw = np.nan_to_num(raw, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+    start_idx = max(0, int(start_idx))
     if raw.size == 0:
         return []
     if time_values is None:
@@ -162,11 +164,16 @@ def detect_peaks_cwt(
         fit = fit_gaussian(corrected, int(peak_idx), max(config.min_peak_width, int(width)))
         center_pos = fit.mean if fit is not None else float(peak_idx)
         center_time = float(np.interp(center_pos, sample_positions, time_axis) + time_offset)
-        left_bound = int(round(np.interp(left_pos, sample_positions, time_axis)))
-        right_bound = int(round(np.interp(right_pos, sample_positions, time_axis)))
+        # Integration consumes indices in the original spectrum, even if the
+        # supplied TOF axis has a different origin or spacing.
+        left_bound = start_idx + round(left_pos)
+        right_bound = start_idx + round(right_pos)
+        center_index = start_idx + int(round(np.clip(center_pos, 0, raw.size - 1)))
+        if fit is not None:
+            fit.mean += start_idx
         peak_results.append(
             Peak(
-                index=int(round(center_time)),
+                index=center_index,
                 time=center_time,
                 mz=float(calibration.tof_to_mz(center_time)),
                 intensity=float(raw[int(peak_idx)]),

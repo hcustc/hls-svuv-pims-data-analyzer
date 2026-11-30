@@ -12,6 +12,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from bl03u_masstool.core.pie_analysis import fit_species_combination_with_curve
 from bl03u_masstool.core.pie_state import (
     PieStateManager,
     compute_project_fingerprint,
@@ -821,3 +822,82 @@ class TestSecurityAndIntegrity:
         # Should only have npz files for actual m/z values
         assert len(npz_files) == 1  # Only mz_46 has success=True
         assert 'mz_46.npz' in npz_files
+
+
+@pytest.mark.parametrize('separate_primary_id', [False, True])
+def test_merged_fit_fingerprints_every_database_record(
+    tmp_path, sample_curves, sample_database, separate_primary_id
+):
+    database = [dict(sample_database[0], id=i, mz=46) for i in (0, 2)]
+    curve = sample_curves[46]
+    model = fit_species_combination_with_curve(
+        database, curve['energies'], curve['intensities'],
+        coefficient_mode='manual', coefficients={0: 1., 2: 1.},
+    )
+    assert model['species'][0]['ids'] == [0, 2]
+    if separate_primary_id:
+        model['species'][0].update(id=0, ids=[2])
+
+    manager = PieStateManager(str(tmp_path))
+    calib = MockCalibration()
+    assert manager.save_state(sample_curves, database, calib, {}, {46: {'success': True, 'model': model}}, 'hash')[0]
+    result = manager.load_state(sample_curves, database, calib)['results']['46']
+    assert result['_status'] == 'COMPLETED'
+    assert result['components'][0]['species_id'] == 0
+    assert result['pics_data_fingerprint']['used_species_ids'] == [0, 2]
+    database[1]['cross_sections'] = database[1]['cross_sections'] * 2
+    assert manager.load_state(sample_curves, database, calib)['results']['46']['_status'] == 'OBSOLETE'
+
+
+@pytest.mark.parametrize('failure', ['npz_write', 'missing_npz', 'manifest.json', 'configs.json', 'results.json'])
+def test_incomplete_save_preserves_previous_state(
+    tmp_path, monkeypatch, failure, sample_curves, sample_database, sample_fit_results
+):
+    manager = PieStateManager(str(tmp_path))
+    args = (sample_curves, sample_database, MockCalibration(), {}, sample_fit_results)
+    assert manager.save_state(*args, 'original') == (True, None)
+
+    if failure == 'npz_write':
+        # Recover a backup left by an interrupted directory swap.
+        os.rename(manager.state_dir, manager.backup_dir)
+
+        def fail_write(*args, **kwargs):
+            raise OSError('disk full')
+        monkeypatch.setattr(np, 'savez_compressed', fail_write)
+    elif failure == 'missing_npz':
+        monkeypatch.setattr(np, 'savez_compressed', lambda *args, **kwargs: None)
+    else:
+        write_json = manager._write_json
+
+        def corrupt_document(path, data):
+            write_json(path, [] if Path(path).name == failure else data)
+
+        monkeypatch.setattr(manager, '_write_json', corrupt_document)
+
+    success, error = manager.save_state(*args, 'replacement')
+    assert not success and error
+    loaded = manager.load_state(*args[:3])
+    assert loaded['manifest']['global_config_hash'] == 'original'
+    assert loaded['results']['46']['_status'] == 'COMPLETED'
+    assert not Path(manager.temp_dir).exists()
+
+
+def test_load_arrays_validates_current_and_legacy_names_and_closes_file(tmp_path, monkeypatch, caplog):
+    manager = PieStateManager(str(tmp_path))
+    arrays = Path(manager.arrays_dir)
+    arrays.mkdir(parents=True)
+    fields = ('experimental', 'total_fit', 'residual', 'components', 'residuals')
+    np.savez_compressed(arrays / 'mz_46.npz', **{key: np.array(4) for key in fields})
+    opened = []
+    load = np.load
+
+    def capture(*args, **kwargs):
+        assert kwargs['allow_pickle'] is False
+        opened.append(load(*args, **kwargs))
+        return opened[-1]
+
+    monkeypatch.setattr(np, 'load', capture)
+    assert manager.load_mz_arrays(46).keys() == set(fields)
+    assert opened[0].zip is None
+    for key in fields:
+        assert f'Unexpected ndim for {key}:' in caplog.text

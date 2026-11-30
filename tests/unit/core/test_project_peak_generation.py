@@ -18,16 +18,19 @@ def _write_spectrum(path: Path) -> None:
     path.write_text("\n".join([*header, *values]), encoding="utf-8")
 
 
+@pytest.mark.parametrize("relative", [False, True])
 def test_generate_project_peak_set_persists_detected_ranges(
     tmp_path,
     monkeypatch,
+    relative,
 ):
+    monkeypatch.setenv("BL03U_USER_DATA_DIR", str(tmp_path))
     project = tmp_path / "project"
     source = project / "raw_data" / "sum"
     _write_spectrum(source / "scan.txt")
     settings = ProjectSettings(
-        output_dir=str(project),
-        sum_spectrum_folder=str(source),
+        output_dir="project" if relative else str(project),
+        sum_spectrum_folder="raw_data/sum" if relative else str(source),
         detection_min_idx=0,
     )
     monkeypatch.setattr(
@@ -69,4 +72,12 @@ def test_generate_project_peak_set_requires_registered_sum_folder(tmp_path):
     )
 
     with pytest.raises(FileNotFoundError, match="累计谱目录不存在"):
+        generate_project_peak_set(settings)
+
+
+@pytest.mark.parametrize("blank", ["", "  ", None])
+def test_blank_sum_folder_never_scans_project_root(tmp_path, blank):
+    _write_spectrum(tmp_path / "unrelated.txt")
+    settings = ProjectSettings(output_dir=str(tmp_path), sum_spectrum_folder=blank)
+    with pytest.raises(FileNotFoundError, match="累计谱"):
         generate_project_peak_set(settings)

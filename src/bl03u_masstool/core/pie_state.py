@@ -16,7 +16,6 @@ import math
 import re
 from typing import Dict, List, Any, Optional, Tuple
 from datetime import datetime, timezone
-import tempfile
 
 import numpy as np
 
@@ -61,6 +60,16 @@ def curve_nominal_mz(curves: Dict[PieCurveKey, Dict], curve_key: PieCurveKey) ->
     curve = curves.get(curve_key, {})
     value = curve.get("mz_rounded", curve.get("mz", curve_key))
     return int(round(float(value)))
+
+
+def _component_species_ids(components: List[Dict]) -> List[int]:
+    """Collect contributing database IDs, including single-ID legacy components."""
+    return [
+        sid
+        for component in components
+        for sid in component.get('species_ids', [component.get('species_id')])
+        if sid is not None
+    ]
 
 
 class PieStateManager:
@@ -267,19 +276,13 @@ class PieStateManager:
                 warnings.append('PICS 截面数据已更新，部分结果可能已过期')
                 obsolete_reasons['_global_database'] = 'PICS 数据库已更新'
 
-            # Compute current fingerprints for validity checks
-            current_project_fp = compute_project_fingerprint(curves, calibration)
-            current_database_fp = compute_database_fingerprint(database)
             current_per_mz_fps = {}
             for mz_str in per_mz_results.keys():
                 try:
                     curve_key = parse_pie_curve_key(mz_str)
                     result = per_mz_results[mz_str]
                     if result.get('success'):
-                        used_species_ids = [
-                            c.get('species_id') for c in result.get('components', [])
-                            if c.get('species_id') is not None
-                        ]
+                        used_species_ids = _component_species_ids(result.get('components', []))
                         current_per_mz_fps[mz_str] = compute_per_mz_pics_fingerprint(
                             curve_nominal_mz(curves, curve_key),
                             used_species_ids,
@@ -415,12 +418,17 @@ class PieStateManager:
 
         try:
             # Safe load: no pickle deserialization
-            data = np.load(npz_path, allow_pickle=False)
-            arrays = {name: data[name] for name in data.files}
+            with np.load(npz_path, allow_pickle=False) as data:
+                arrays = {name: data[name] for name in data.files}
 
             # Validate array shapes and dtypes
             expected_arrays = {
                 'energies': (float, 1),  # (dtype, ndim)
+                'experimental': (float, 1),
+                'total_fit': (float, 1),
+                'components': (float, 2),
+                'residual': (float, 1),
+                # Legacy field names.
                 'intensities': (float, 1),
                 'fitted_curve': (float, 1),
                 'component_curves': (None, None),  # Variable shape
@@ -528,19 +536,6 @@ class PieStateManager:
                 model = result['model']
                 species_list = model.get('species', result.get('components', []))
 
-                # Extract used species IDs
-                used_species_ids = [
-                    sp.get('id') for sp in species_list if sp.get('id') is not None
-                ]
-
-                # Compute fingerprints at fit time
-                project_fp = compute_project_fingerprint(curves, calibration)
-                per_mz_pics_fp = compute_per_mz_pics_fingerprint(
-                    nominal_mz,
-                    used_species_ids,
-                    database,
-                )
-
                 # Metrics
                 result_entry['metrics'] = {
                     'r_squared': float(model.get('r_squared', 0.0)),
@@ -549,18 +544,24 @@ class PieStateManager:
                 }
 
                 # Components (species with contributions)
-                result_entry['components'] = [
-                    {
-                        'species_id': sp.get('id') or next(iter(sp.get('ids') or []), None),
+                components = []
+                for sp in species_list:
+                    # The fitter can merge multiple PICS records into one component.
+                    ids = list(dict.fromkeys(
+                        sid for sid in (sp.get('id'), *(sp.get('ids') or []))
+                        if sid is not None
+                    ))
+                    components.append({
+                        'species_id': ids[0] if ids else None,
+                        'species_ids': ids,
                         'species': sp.get('species'),
                         'formula': sp.get('formula'),
                         'smiles': sp.get('smiles'),
                         'coefficient': float(sp.get('coefficient', 0.0)),
                         'contribution_percent': float(sp.get('contribution_percent', 0.0)),
                         'ionization_energy': float(sp.get('ie', 0.0)) if sp.get('ie') is not None else None,
-                    }
-                    for sp in species_list
-                ]
+                    })
+                result_entry['components'] = components
 
                 # Array references
                 result_entry['arrays'] = {
@@ -572,8 +573,12 @@ class PieStateManager:
                 }
 
                 # Fingerprints (snapshots at fit time)
-                result_entry['experimental_data_fingerprint'] = project_fp['curve_data_hash']
-                result_entry['pics_data_fingerprint'] = per_mz_pics_fp
+                result_entry['experimental_data_fingerprint'] = compute_project_fingerprint(
+                    curves, calibration
+                )['curve_data_hash']
+                result_entry['pics_data_fingerprint'] = compute_per_mz_pics_fingerprint(
+                    nominal_mz, _component_species_ids(components), database
+                )
 
             per_mz_results[str(mz)] = result_entry
 
@@ -631,21 +636,31 @@ class PieStateManager:
 
         # Write to NPZ with compression, no pickle
         if arrays_dict:
-            try:
-                np.savez_compressed(npz_path, **arrays_dict)
-            except Exception as e:
-                logger.error(f'Failed to save arrays for m/z {mz}: {e}')
+            np.savez_compressed(npz_path, **arrays_dict)
 
     def _verify_saved_state(self) -> None:
         """Verify that saved state is readable."""
-        manifest_path = os.path.join(self.temp_dir, 'manifest.json')
-        configs_path = os.path.join(self.temp_dir, 'configs.json')
-        results_path = os.path.join(self.temp_dir, 'results.json')
+        def read_object(filename: str) -> dict:
+            document = self._read_json(os.path.join(self.temp_dir, filename))
+            if not isinstance(document, dict):
+                raise RuntimeError(f'Invalid saved PIE state: {filename}')
+            return document
 
-        # Try to read all files
-        self._read_json(manifest_path)
-        self._read_json(configs_path)
-        self._read_json(results_path)
+        read_object('manifest.json')
+        read_object('configs.json')
+        results = read_object('results.json').get('per_mz_results')
+        if not isinstance(results, dict):
+            raise RuntimeError('Invalid saved PIE state: results.json')
+        for result in results.values():
+            arrays = result.get('arrays', {}) if isinstance(result, dict) else None
+            if not isinstance(arrays, dict):
+                raise RuntimeError('Invalid saved PIE array references in results.json')
+            for reference in arrays.values():
+                filename = reference.partition('#')[0] if isinstance(reference, str) else ''
+                if not _PIE_ARRAY_REFERENCE_RE.fullmatch(filename) or not os.path.isfile(
+                    os.path.join(self.temp_dir, filename)
+                ):
+                    raise RuntimeError(f'Missing or invalid saved PIE array: {filename}')
 
     def _write_json(self, path: str, data: Dict) -> None:
         """Write JSON file with UTF-8 encoding."""

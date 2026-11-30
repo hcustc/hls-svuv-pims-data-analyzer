@@ -3,6 +3,7 @@ from __future__ import annotations
 import zipfile
 from pathlib import Path
 
+import pytest
 import yaml
 
 from bl03u_masstool.core.project_lifecycle import (
@@ -13,6 +14,8 @@ from bl03u_masstool.core.project_lifecycle import (
     ensure_project_structure,
     export_project_archive,
     import_initial_project_data,
+    import_project_source,
+    scan_project_artifacts,
     materialize_project_data_sources,
     next_project_stage,
     validate_data_source,
@@ -198,3 +201,52 @@ def test_data_source_validation_caps_large_directory_counts(tmp_path):
     assert record.is_valid is True
     assert record.file_count == DATA_SOURCE_FILE_COUNT_LIMIT
     assert record.detail == f"至少 {DATA_SOURCE_FILE_COUNT_LIMIT} 个文件"
+
+
+def test_import_skips_dangling_destination_names(tmp_path):
+    project = tmp_path / "project"
+    settings = ProjectSettings(output_dir=str(project))
+    source = tmp_path / "spectrum.txt"
+    source.write_text("new spectrum")
+    folder = project / "raw_data" / "single_spectrum"
+    folder.mkdir(parents=True)
+    for name in ("spectrum.txt", "spectrum_2.txt"):
+        (folder / name).symlink_to(tmp_path / "missing")
+
+    import_project_source(settings, source, "single_spectrum", mode="copy")
+    assert Path(settings.single_spectrum_file) == folder / "spectrum_3.txt"
+    assert (folder / "spectrum_3.txt").read_text() == "new spectrum"
+    assert not (tmp_path / "missing").exists()
+
+
+def test_archive_includes_registered_link_and_preserves_prior_zip_on_failure(tmp_path, monkeypatch):
+    root = tmp_path / "project"
+    settings = ProjectSettings(output_dir=str(root))
+    source = tmp_path / "external.txt"
+    source.write_text("registered source")
+    import_project_source(settings, source, "single_spectrum", mode="link")
+    destination = root / "exports" / "project.zip"
+    export_project_archive(settings, destination)
+    with zipfile.ZipFile(destination) as archive:
+        assert archive.read("project/_registered_external/single_spectrum_file/external.txt") == b"registered source"
+        assert not any(name.endswith((".tmp", ".zip")) for name in archive.namelist())
+    before = destination.read_bytes()
+
+    def fail_write(*args, **kwargs):
+        raise OSError("archive write failed")
+
+    monkeypatch.setattr(zipfile.ZipFile, "write", fail_write)
+    with pytest.raises(OSError, match="archive write failed"):
+        export_project_archive(settings, destination)
+    assert destination.read_bytes() == before
+    assert list(destination.parent.iterdir()) == [destination]
+
+
+def test_snapshot_scan_skips_broken_symlinks(tmp_path):
+    versions = tmp_path / "versions"
+    versions.mkdir()
+    (versions / "vanished.zip").symlink_to(versions / "missing")
+    snapshot = versions / "snapshot.zip"
+    snapshot.touch()
+    records = scan_project_artifacts(ProjectSettings(output_dir=str(tmp_path)))
+    assert [r.path for r in records if r.artifact_type == "snapshot"] == [str(snapshot)]

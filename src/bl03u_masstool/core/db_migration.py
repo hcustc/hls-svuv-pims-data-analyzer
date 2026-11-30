@@ -22,6 +22,7 @@ The SQL is executed inside a single transaction per version step.
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 # Increment this whenever the schema or maintained reference data changes and
@@ -76,7 +77,7 @@ def ensure_database_up_to_date(path: Path) -> None:
         _build_and_stamp(path)
         return
 
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn:
         db_version = get_user_version(conn)
 
     if db_version == SCHEMA_VERSION:
@@ -100,13 +101,27 @@ def _build_and_stamp(path: Path) -> None:
     # build_species_database_from_seed already stamps the version; nothing else needed.
 
 
+def execute_migration_sql(conn: sqlite3.Connection, sql: str) -> None:
+    """Execute a migration script without implicitly committing the caller's transaction."""
+    start = 0
+    for index, char in enumerate(sql):
+        if char == ";" and sqlite3.complete_statement(sql[start:index + 1]):
+            # SQLite recognizes semicolons inside literals, comments and triggers.
+            conn.execute(sql[start:index + 1])
+            start = index + 1
+    if sql[start:].strip():
+        conn.execute(sql[start:])
+
+
 def _run_migrations(path: Path, from_version: int) -> None:
     """Apply all migrations from *from_version + 1* up to SCHEMA_VERSION."""
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path, isolation_level=None)) as conn:
         conn.execute("PRAGMA foreign_keys = ON")
         for version in range(from_version + 1, SCHEMA_VERSION + 1):
-            sql = _MIGRATIONS.get(version, "")
-            if sql.strip():
-                conn.executescript(sql)
-            set_user_version(conn, version)
-        conn.commit()
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                # Another opener may have applied this step while we waited.
+                if get_user_version(conn) >= version:
+                    continue
+                execute_migration_sql(conn, _MIGRATIONS[version])
+                set_user_version(conn, version)

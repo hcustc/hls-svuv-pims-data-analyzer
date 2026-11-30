@@ -319,3 +319,49 @@ def test_integrate_peak_refits_gaussian_on_current_spectrum():
         gaussian_params=GaussianFit(amplitude=1000.0, mean=22.0, std_dev=2.0, fwhm=4.7, baseline=0.0),
     )
     assert integrate_peak([0.0] * 50, peak, prefer_gaussian=True) == 0.0
+
+
+def test_cwt_uses_global_sample_indices_with_separate_time_axis_and_offset():
+    x = np.arange(100)
+    y = 50 * np.exp(-0.5 * ((x - 50) / 4) ** 2)
+    y[[5, 10, 15]] = [np.nan, np.inf, -np.inf]
+    config = CwtPeakDetectionConfig(baseline_method="min", prominence_ratio=0.2)
+    peak, = detect_peaks_cwt(y, start_idx=200, time_values=1000 + 2.5 * x, time_offset=25, config=config)
+    assert peak.index == 250
+    assert peak.gaussian_params.mean == pytest.approx(250, abs=0.1)
+    assert peak.time == pytest.approx(1150, abs=0.25)
+    assert 200 <= peak.left_bound < peak.index < peak.right_bound < 300
+
+
+def test_legacy_peak_detection_skips_index_zero_and_sanitizes_adjacent_nan():
+    values = np.zeros(80)
+    values[0] = 100
+    values[39:42] = [np.nan, 15, 0]
+    peaks = detect_peaks_in_range(values, detection_min_idx=0)
+    assert [peak.index for peak in peaks] == [40]
+
+
+def test_configured_integration_intersects_requested_window_with_data():
+    from bl03u_masstool.core.integration import integrate_by_config
+
+    windows = {
+        name: {"Start": left, "End": right}
+        for name, left, right in [
+            ("partial", -2, 1), ("beyond", 8, 20), ("before", -5, -2),
+            ("reversed", 2, 1), ("full", -5, 9),
+        ]
+    }
+    assert integrate_by_config([2, 8, 10], windows, mode="height") == {
+        "partial": 8, "beyond": 0, "before": 0, "reversed": 0, "full": 10,
+    }
+    assert integrate_by_config([2, 8, 10], windows)["partial"] == pytest.approx(0.05)
+
+
+def test_manual_ranges_allow_structured_extra_metadata(tmp_path):
+    path = tmp_path / "peaks.yaml"
+    path.write_text(
+        "peaks:\n  - mz: 22\n    start: 21\n    end: 23\n"
+        "    tags: [a, b]\n    source: {file: source.txt}\n", encoding="utf-8",
+    )
+    peak, = load_peak_ranges(path)
+    assert (peak.mz, peak.left_bound, peak.right_bound) == (22, 21, 23)

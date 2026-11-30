@@ -38,6 +38,7 @@ from bl03u_masstool.api.jobs import (
     get_pics_library as _get_pics_library,
     job_ttl_seconds as _job_ttl_seconds,
     max_jobs as _max_jobs,
+    register_pics_library,
     update_job as _update_job,
 )
 from bl03u_masstool.api.schemas import IsotopePayload, PieFitPayload, PieStartPayload
@@ -76,7 +77,8 @@ logger = logging.getLogger(__name__)
 app = FastAPI(title="BL03U MassSpectrumTool API")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=["http://127.0.0.1", "http://localhost"],
+    allow_origin_regex=r"^https?://(127\.0\.0\.1|localhost)(:\d+)?$",
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -473,7 +475,6 @@ def _write_pics_records(records: List[Dict[str, Any]], mode: str, confirm_overwr
 
 
 def _create_session_pics_library(records: List[Dict[str, Any]], filename: str) -> Dict[str, Any]:
-    _cleanup_expired_pics_libraries()
     library_id = uuid.uuid4().hex
     database_path = Path(tempfile.gettempdir()) / "bl03u_mstool_pics" / f"{library_id}.sqlite"
     result = _write_pics_records_to_path(
@@ -490,8 +491,7 @@ def _create_session_pics_library(records: List[Dict[str, Any]], filename: str) -
         parsed_species=int(result["parsed_species"]),
         inserted_points=int(result["inserted_points"]),
     )
-    with PICS_LIBRARIES_LOCK:
-        PICS_LIBRARIES[library_id] = library
+    register_pics_library(library)
     result.update(
         {
             "scope": "session",

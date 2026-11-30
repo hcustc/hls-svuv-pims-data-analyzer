@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+from contextlib import ExitStack, closing, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
 import re
 import socket
 import sqlite3
+import threading
 import time
 from typing import Any
 from urllib.parse import parse_qs, quote, urlencode, urljoin, urlparse
@@ -29,6 +32,40 @@ except Exception:  # pragma: no cover - dependency error is raised at runtime
 NIST_BASE_URL = "https://webbook.nist.gov"
 NIST_SEARCH_URL = f"{NIST_BASE_URL}/cgi/cbook.cgi"
 KJ_PER_MOL_PER_EV = 96.48533212331002
+
+_ipv4_lock = threading.Lock()
+_ipv4_users = 0
+_ipv4_requested = ContextVar("nist_ipv4_requested", default=False)
+_ipv4_cleanup = ExitStack()
+
+
+@contextmanager
+def _request_address_family(force_ipv4: bool):
+    """Share urllib3's resolver hook while limiting IPv4 to the requesting context."""
+    global _ipv4_users
+    if not force_ipv4 or urllib3_connection is None:
+        yield
+        return
+
+    with _ipv4_lock:
+        if _ipv4_users == 0:
+            original = urllib3_connection.allowed_gai_family
+            _ipv4_cleanup.callback(setattr, urllib3_connection, "allowed_gai_family", original)
+
+            def allowed_family():
+                return socket.AF_INET if _ipv4_requested.get() else original()
+
+            urllib3_connection.allowed_gai_family = allowed_family
+        _ipv4_users += 1
+    token = _ipv4_requested.set(True)
+    try:
+        yield
+    finally:
+        _ipv4_requested.reset(token)
+        with _ipv4_lock:
+            _ipv4_users -= 1
+            if _ipv4_users == 0:
+                _ipv4_cleanup.close()
 
 
 @dataclass(frozen=True)
@@ -253,7 +290,7 @@ def lookup_local_ionization_energy(
     normalized = query.strip()
     if not normalized:
         return None
-    with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as conn:
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
         row = conn.execute(
             """
             SELECT id, name, mz, ionization_energy
@@ -305,7 +342,7 @@ def lookup_local_ionization_candidates_by_mz(
     path = Path(db_path) if db_path is not None else species_database_path()
     if not path.exists():
         return tuple()
-    with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as conn:
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
         rows = conn.execute(
             """
             SELECT id, name, mz, ionization_energy
@@ -598,17 +635,12 @@ class NistWebBookClient:
         }
         timeout = (self.timeout, self.timeout)
         last_error: Exception | None = None
-        old_allowed_gai_family = None
-        session = None
         for attempt in range(1, self.retries + 1):
             try:
-                session = requests.Session()
-                if self.force_ipv4 and urllib3_connection is not None:
-                    old_allowed_gai_family = urllib3_connection.allowed_gai_family
-                    urllib3_connection.allowed_gai_family = lambda: socket.AF_INET
-                response = session.get(url, headers=headers, timeout=timeout, allow_redirects=True)
-                response.raise_for_status()
-                return _fix_nist_html(response.text), response.url
+                with requests.Session() as session, _request_address_family(self.force_ipv4):
+                    response = session.get(url, headers=headers, timeout=timeout, allow_redirects=True)
+                    response.raise_for_status()
+                    return _fix_nist_html(response.text), response.url
             except requests.HTTPError as exc:
                 status = exc.response.status_code if exc.response is not None else "unknown"
                 reason = exc.response.reason if exc.response is not None else str(exc)
@@ -618,15 +650,6 @@ class NistWebBookClient:
                 if attempt < self.retries:
                     time.sleep(self.retry_delay * attempt)
                     continue
-            finally:
-                if old_allowed_gai_family is not None and urllib3_connection is not None:
-                    urllib3_connection.allowed_gai_family = old_allowed_gai_family
-                    old_allowed_gai_family = None
-                if session is not None:
-                    try:
-                        session.close()
-                    except Exception:
-                        pass
         raise RuntimeError(f"无法连接 NIST WebBook（已重试 {self.retries} 次）: {last_error}") from last_error
 
     def _load_compound_by_id(self, nist_id: str) -> NistCompoundIonization:

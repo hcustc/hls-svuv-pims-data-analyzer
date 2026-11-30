@@ -94,6 +94,7 @@ ISOTOPE_EXACT_MASSES = {
 
 FORMULA_ORDER = ("C", "H")
 HYDRATE_SEPARATORS = {"·", "•", "."}
+ISOTOPE_LABEL = re.compile(r"\[(\d+)([A-Z][a-z]?)\]")
 
 
 @dataclass(frozen=True)
@@ -187,7 +188,8 @@ class _FormulaParser:
             if char == "[":
                 element, mass_number = self._parse_isotope_label()
                 count = self._parse_count()
-                composition[element] = composition.get(element, 0) + count
+                label = f"[{mass_number}{element}]"
+                composition[label] = composition.get(label, 0) + count
                 monoisotopic_mass += _isotope_exact_mass(element, mass_number) * count
                 nominal_mass += int(mass_number) * count
                 continue
@@ -224,7 +226,7 @@ class _FormulaParser:
         return element
 
     def _parse_isotope_label(self) -> tuple[str, int]:
-        match = re.match(r"\[(\d+)([A-Z][a-z]?)\]", self.text[self.pos :])
+        match = ISOTOPE_LABEL.match(self.text, self.pos)
         if not match:
             raise ValueError(f"invalid isotope label near: {self.text[self.pos:]}")
         mass_number = int(match.group(1))
@@ -267,8 +269,19 @@ def _parse_formula_detail(formula: str) -> ParsedFormula:
     return ParsedFormula(composition, float(monoisotopic_mass), int(nominal_mass))
 
 
-def parse_formula(formula: str) -> dict[str, int]:
-    return dict(_parse_formula_detail(formula).composition)
+def _element_counts(composition: Mapping[str, int]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for atom, count in composition.items():
+        label = ISOTOPE_LABEL.fullmatch(atom)
+        element = label.group(2) if label else atom
+        counts[element] = counts.get(element, 0) + count
+    return counts
+
+
+def parse_formula(formula: str, *, preserve_isotopes: bool = False) -> dict[str, int]:
+    """Return elemental counts, optionally keeping fixed labels such as [13C] as keys."""
+    composition = _parse_formula_detail(formula).composition
+    return composition if preserve_isotopes else _element_counts(composition)
 
 
 def formula_to_string(composition: Mapping[str, int]) -> str:
@@ -286,6 +299,10 @@ def formula_to_string(composition: Mapping[str, int]) -> str:
 def composition_nominal_mass(composition: Mapping[str, int]) -> int:
     mass = 0
     for element, count in composition.items():
+        label = ISOTOPE_LABEL.fullmatch(element)
+        if label and label.group(2) in ISOTOPES:
+            mass += int(label.group(1)) * int(count)
+            continue
         if element not in ISOTOPES:
             raise ValueError(f"unknown element: {element}")
         nominal_isotope = max(ISOTOPES[element], key=lambda item: item[1])[0]
@@ -300,6 +317,10 @@ def formula_nominal_mass(formula: str) -> int:
 def composition_monoisotopic_mass(composition: Mapping[str, int]) -> float:
     mass = 0.0
     for element, count in composition.items():
+        label = ISOTOPE_LABEL.fullmatch(element)
+        if label and label.group(2) in ISOTOPES:
+            mass += _isotope_exact_mass(label.group(2), int(label.group(1))) * int(count)
+            continue
         if element not in MONOISOTOPIC_MASSES:
             raise ValueError(f"unknown element: {element}")
         mass += MONOISOTOPIC_MASSES[element] * int(count)
@@ -349,15 +370,18 @@ def _tolerance_to_da(target_mass: float, tolerance: float, tolerance_unit: str) 
 
 
 def formula_double_bond_equivalent(composition: Mapping[str, int]) -> float | None:
-    """Return the basic CHN/halogen double-bond equivalent when applicable."""
+    """Return the double-bond equivalent assuming trivalent N and P."""
+    if any(atom.startswith("[") for atom in composition):
+        composition = _element_counts(composition)
     supported = {"C", "H", "N", "O", "F", "P", "S", "Cl", "Br", "I"}
     if any(element not in supported for element, count in composition.items() if int(count) > 0):
         return None
     carbon = int(composition.get("C", 0))
     hydrogen = int(composition.get("H", 0))
     nitrogen = int(composition.get("N", 0))
+    phosphorus = int(composition.get("P", 0))
     halogens = sum(int(composition.get(element, 0)) for element in ("F", "Cl", "Br", "I"))
-    return float((2 * carbon + 2 + nitrogen - hydrogen - halogens) / 2.0)
+    return float((2 * carbon + 2 + nitrogen + phosphorus - hydrogen - halogens) / 2.0)
 
 
 def _passes_basic_formula_rules(composition: Mapping[str, int]) -> bool:
@@ -458,6 +482,9 @@ def generate_formula_candidates(
 
 @lru_cache(maxsize=256)
 def _element_distribution(element: str, count: int) -> tuple[tuple[float, float], ...]:
+    label = ISOTOPE_LABEL.fullmatch(element)
+    if label:
+        return ((float(int(label.group(1)) * count), 1.0),)
     distribution = {0.0: 1.0}
     for _ in range(count):
         next_distribution = {}
@@ -470,7 +497,7 @@ def _element_distribution(element: str, count: int) -> tuple[tuple[float, float]
 
 
 def calculate_isotope_distribution(formula: str, *, min_percent: float = 0.01) -> list[dict]:
-    composition = parse_formula(formula)
+    composition = parse_formula(formula, preserve_isotopes=True)
     distribution = {0.0: 1.0}
     for element, count in composition.items():
         element_dist = dict(_element_distribution(element, count))

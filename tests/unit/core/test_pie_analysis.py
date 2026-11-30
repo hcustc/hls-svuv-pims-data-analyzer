@@ -1169,3 +1169,74 @@ def test_ratio_curve_masks_low_snr_points_and_keeps_valid_count():
         [0.32, 0.32]
     )
     assert ratio.loc[1, "mask_reason"] == "低SNR"
+
+
+@pytest.mark.parametrize("normalize_time", [False, True])
+def test_pie_replicate_sum_scales_blank_counts_and_variance(tmp_path, normalize_time):
+    peak_file = tmp_path / "peaks.csv"
+    peak_file.write_text("mz,peak,start,end\n22,22,22,22\n", encoding="utf-8")
+    for name, duration, counts in [("sample_a", 2, 20), ("sample_b", 3, 30), ("blank", 2, 8)]:
+        header = ["Energy:12 eV", "IO:1 nA", f"Time:{duration} s"] + ["Metadata"] * 7
+        values = [0] * 40
+        values[22] = counts
+        (tmp_path / f"{name}.txt").write_text(
+            "\n".join(header + [str(y) for y in values]), encoding="utf-8",
+        )
+    row = analyze_pie_folder(
+        tmp_path, manual_peak_path=peak_file, replicate_mode="sum",
+        integration_method="sum_counts", photon_normalize=False, normalize_by_time=normalize_time,
+    ).iloc[0]
+    assert row["raw_area"] == 34  # 50 gross counts minus two sample-equivalents of blank.
+    assert row["count_rate"] == pytest.approx(50 / 5 - 8 / 2)
+    if normalize_time:
+        signal, variance = 50 / 5 - 8 / 2, 50 / 5**2 + 8 / 2**2
+    else:
+        signal, variance = 34, 50 + 2**2 * 8
+    assert row["merged_intensity"] == pytest.approx(signal)
+    assert row["signal_to_noise"] == pytest.approx(signal / np.sqrt(variance))
+
+
+@pytest.mark.parametrize("order", [(2, 0, 1), (1, 2, 0), (0, 1, 2)])
+def test_first_segment_scaling_reaches_indirect_overlaps(order):
+    segments = []
+    gains = [2, 4, 8]
+    for offset, gain in enumerate(gains):
+        energies = np.array([9, 10]) + offset
+        signals = energies * gain
+        segments.append(pd.DataFrame({
+            "energy": energies, "mz": 30.0, "mz_rounded": 30, "normalized_intensity": signals,
+            "raw_area": signals, "photon_normalized_intensity": signals, "signal_to_noise": 20.0,
+            "species": "NO", "file_count": 1, "io": 1.0, "light_source": "io",
+            "left_bound": 29, "right_bound": 31,
+        }))
+
+    merged = merge_pie_segments(
+        [segments[i] for i in order], merge_method="first_segment_dominant",
+        min_overlap_energies=1, min_scale_channels=1,
+    )
+    anchor_gain = gains[order[0]]
+    np.testing.assert_allclose(merged["merged_intensity"], anchor_gain * merged["energy"])
+    diagnostics = {d["segment"]: d for d in merged.attrs["segment_scaling_diagnostics"]}
+    for position, original_index in enumerate(order):
+        assert diagnostics[position]["factor"] == pytest.approx(anchor_gain / gains[original_index])
+        if abs(original_index - order[0]) == 2:
+            assert diagnostics[position]["reference_segment"] == order.index(1)
+
+
+def test_locked_candidate_without_id_survives_prefit_filtering():
+    from bl03u_masstool.core.pie_analysis import identify_species_for_mz_with_curve
+
+    candidates = [
+        {"mz": 30, "species": "no curve"},
+        {"mz": 30, "species": "locked", "energies": [10, 11], "cross_sections": [0, 1]},
+        {"mz": 30, "species": "active", "id": 2, "energies": [10, 11], "cross_sections": [1, 0]},
+        {"mz": 30, "species": "unlocked", "energies": [10, 11], "cross_sections": [0, 1]},
+    ]
+    model = identify_species_for_mz_with_curve(candidates, 30, [10, 11], [1, 0], locked_species=["locked"])
+    fitted = {s["species"]: s for s in model["species"]}
+    assert set(fitted) == {"locked", "active"}
+    assert fitted["locked"]["coefficient"] == 0
+    assert model["locked_species_ids"] == fitted["locked"]["ids"]
+    assert fitted["active"]["ids"] == [2]
+    assert fitted["locked"]["ids"] != [2]
+    assert "id" not in candidates[1]

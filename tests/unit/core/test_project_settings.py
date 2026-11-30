@@ -564,3 +564,24 @@ def test_atomic_save_failure_keeps_previous_project_yaml(tmp_path, monkeypatch):
 
     assert path.read_bytes() == before
     assert not list(path.parent.glob(".project.yaml.*.tmp"))
+
+
+def test_project_paths_expand_home_before_portable_storage_and_loading(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    root = home / "project"
+    config = root / "config" / "project.yaml"
+    settings = ProjectSettings(
+        output_dir=str(root), manual_peak_file="~/project/peaks.csv",
+        pics_database_path="~/library/pics.sqlite",
+    )
+    save_project_settings(settings, config)
+    stored = yaml.safe_load(config.read_text(encoding="utf-8"))
+    assert stored["data_sources"]["manual_peak_file"] == "peaks.csv"
+    assert stored["data_sources"]["pics_database_path"] == str(home / "library" / "pics.sqlite")
+    stored["data_sources"]["pics_database_path"] = r"~\library\pics.sqlite"
+    config.write_text(yaml.safe_dump(stored), encoding="utf-8")
+    loaded = load_project_settings(config)
+    assert loaded.pics_database_path == str(home / "library" / "pics.sqlite")
+    assert loaded.manual_peak_file == str(root / "peaks.csv")

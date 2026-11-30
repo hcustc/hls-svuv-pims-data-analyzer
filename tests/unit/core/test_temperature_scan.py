@@ -279,7 +279,8 @@ def test_temperature_filename_replicates_can_average_or_sum(tmp_path):
         (tmp_path / name).write_text("\n".join(header + [str(value) for value in y]), encoding="utf-8")
 
     write_spectrum("C24110904-0000.txt", 14.601, 10.0)
-    write_spectrum("C24110904-0001.txt", 14.699, 20.0)
+    write_spectrum("C24110904-0001.txt", 14.601, 20.0)
+    write_spectrum("C24110904-0002.txt", 14.699, 40.0)
 
     mean_df = analyze_temperature_folder(
         tmp_path,
@@ -294,7 +295,8 @@ def test_temperature_filename_replicates_can_average_or_sum(tmp_path):
     assert mean_df.iloc[0]["replicate_warning"] == ""
     assert mean_df.iloc[0]["file_count"] == 2
     assert mean_df.iloc[0]["integration_method"] == "sum_counts"
-    assert mean_curves[22]["areas"] == [15.0]
+    assert mean_curves[22]["areas"] == [15.0, 40.0]
+    assert mean_curves[22]["rows"]["photon_energy"].tolist() == [14.601, 14.699]
     assert mean_curves[22]["rows"].iloc[0]["integration_method"] == "sum_counts"
 
     sum_df = analyze_temperature_folder(
@@ -306,7 +308,7 @@ def test_temperature_filename_replicates_can_average_or_sum(tmp_path):
         replicate_mode="sum",
     )
     sum_curves = build_temperature_curves(sum_df)
-    assert sum_curves[22]["areas"] == [30.0]
+    assert sum_curves[22]["areas"] == [30.0, 40.0]
 
 
 def test_temperature_analysis_can_cache_the_exact_annotated_curves(tmp_path):
@@ -909,3 +911,13 @@ def test_temperature_scan_sum_reference_finds_peaks_across_temperatures(tmp_path
 
     assert set(build_temperature_curves(max_df)) == {45}
     assert set(build_temperature_curves(sum_df)) == {20, 45}
+
+
+def test_temperature_folder_without_detected_peaks_has_empty_scan_schema(tmp_path):
+    empty_scan = analyze_temperature_folder(tmp_path)
+    header = ["Energy:12 eV", "Temperature:400 C", "IO:10 nA"] + ["Metadata"] * 7
+    (tmp_path / "scan.txt").write_text("\n".join(header + ["0"] * 100), encoding="utf-8")
+    no_peaks = analyze_temperature_folder(tmp_path, detection_min_idx=0)
+    pd.testing.assert_frame_equal(no_peaks, empty_scan)
+    with pytest.raises(ValueError, match="Kr m/z 84 was not found"):
+        compute_kr_expansion_factors(tmp_path, detection_min_idx=0)

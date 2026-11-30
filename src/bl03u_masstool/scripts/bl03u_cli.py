@@ -18,7 +18,11 @@ from bl03u_masstool.core.analysis_artifacts import (
     build_temperature_evidence_objects,
     write_artifact_bundle,
 )
-from bl03u_masstool.core.config import load_calibration_config, load_peak_detection_config, project_path
+from bl03u_masstool.core.config import (
+    load_calibration_config,
+    load_peak_detection_config,
+    writable_project_path,
+)
 from bl03u_masstool.core.isotope import (
     calculate_isotope_distribution,
     formula_monoisotopic_mass,
@@ -52,7 +56,7 @@ def _parse_mz_values(value: str | None) -> list[int] | None:
 
 
 def _resolve_output(path: str | Path) -> Path:
-    output = project_path(path)
+    output = writable_project_path(Path(path).expanduser())
     output.parent.mkdir(parents=True, exist_ok=True)
     return output
 
@@ -103,13 +107,17 @@ def cmd_pie(args: argparse.Namespace) -> int:
         if args.mass_discrimination is not None
         else normalization.mass_discrimination
     )
+    effective_method = (
+        "sum_counts" if args.integration_method == "gaussian" and args.no_gaussian
+        else args.integration_method
+    )
     df = analyze_pie_folder(
         args.folder,
         calibration=load_calibration_config(),
         recursive=not args.no_recursive,
         energy_decimals=args.energy_decimals,
-        prefer_gaussian=args.integration_method == "gaussian" and not args.no_gaussian,
-        integration_method=args.integration_method,
+        prefer_gaussian=effective_method == "gaussian",
+        integration_method=effective_method,
         manual_peak_path=args.manual_peak_path,
         photon_normalize=photon_mode != "off",
         photon_reference_mode="none" if photon_mode == "off" else photon_mode,
@@ -145,7 +153,7 @@ def cmd_pie(args: argparse.Namespace) -> int:
             parameters={
                 "recursive": not args.no_recursive,
                 "energy_decimals": args.energy_decimals,
-                "integration_method": args.integration_method,
+                "integration_method": effective_method,
                 "manual_peak_path": args.manual_peak_path,
                 "target_mz": args.target_mz,
                 "photon_mode": photon_mode,
@@ -184,11 +192,15 @@ def cmd_temperature(args: argparse.Namespace) -> int:
         if args.mass_discrimination is not None
         else normalization.mass_discrimination
     )
+    effective_method = (
+        "sum_counts" if args.integration_method == "gaussian" and args.no_gaussian
+        else args.integration_method
+    )
     df = analyze_temperature_folder(
         args.folder,
         calibration=load_calibration_config(),
-        prefer_gaussian=args.integration_method == "gaussian" and not args.no_gaussian,
-        integration_method=args.integration_method,
+        prefer_gaussian=effective_method == "gaussian",
+        integration_method=effective_method,
         reference_mode=args.reference_mode,
         manual_peak_path=args.manual_peak_path,
         photon_normalize=not args.no_photon_normalize,
@@ -212,7 +224,7 @@ def cmd_temperature(args: argparse.Namespace) -> int:
             input_path=args.folder,
             parameters={
                 "reference_mode": args.reference_mode,
-                "integration_method": args.integration_method,
+                "integration_method": effective_method,
                 "manual_peak_path": args.manual_peak_path,
                 "photon_normalize": not args.no_photon_normalize,
                 "kr_correct": args.kr_correct,

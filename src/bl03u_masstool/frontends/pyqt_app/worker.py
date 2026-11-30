@@ -11,7 +11,6 @@ All workers emit progress signals to keep UI responsive.
 
 from __future__ import annotations
 
-import shutil
 from pathlib import Path
 from typing import Any
 
@@ -149,29 +148,27 @@ class ExportWorker(ProjectWorker):
         """Export project and emit signals."""
         staging = self.destination.with_name(f"{self.destination.name}.tmp.zip")
         try:
-            self.progress.emit(5, "Validating export destination...")
-            self._check_cancelled()
+            try:
+                self.progress.emit(5, "Validating export destination...")
+                self._check_cancelled()
 
-            self.progress.emit(15, "Preparing export...")
-            self._check_cancelled()
+                self.progress.emit(15, "Preparing export...")
+                self._check_cancelled()
 
-            # Export to temporary location first (safe atomic write)
-            staging_path = export_project_archive(
-                self.settings,
-                staging,
-                include_metadata=self.include_metadata,
-            )
-
-            self._check_cancelled()
-
-            self.progress.emit(90, "Finalizing export...")
-
-            # Atomic replace
-            if self.destination.exists():
-                self.destination.unlink()
-            staging_path.replace(self.destination)
-
-            self._check_cancelled()
+                staging_path = export_project_archive(
+                    self.settings,
+                    staging,
+                    include_metadata=self.include_metadata,
+                )
+                self.progress.emit(90, "Finalizing export...")
+                # Once replace succeeds the export is committed, even if a
+                # cancellation request arrives before the GUI sees finished.
+                self._check_cancelled()
+                staging_path.replace(self.destination)
+            except Exception:
+                # Only this worker removes staging, after the writer has closed.
+                staging.unlink(missing_ok=True)
+                raise
 
             self.export_path = self.destination
             size = self.destination.stat().st_size if self.destination.exists() else 0
@@ -184,17 +181,9 @@ class ExportWorker(ProjectWorker):
                 }
             )
         except OperationCancelledError:
-            shutil.rmtree(staging, ignore_errors=True)
             self.cancelled.emit()
         except Exception as e:
-            shutil.rmtree(staging, ignore_errors=True)
             self.error.emit(f"Export failed: {str(e)}")
-
-    def on_cancel(self):
-        """Clean up staging directory on cancellation."""
-        staging = self.destination.with_name(f"{self.destination.name}.tmp.zip")
-        shutil.rmtree(staging, ignore_errors=True)
-        staging.unlink(missing_ok=True)
 
 
 class ImportWorker(ProjectWorker):

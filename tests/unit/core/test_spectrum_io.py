@@ -45,3 +45,12 @@ def test_read_spectrum_falls_back_when_data_section_contains_metadata(tmp_path):
     assert spectrum.metadata_lines == header + ["note after header"]
     assert spectrum.x.tolist() == [1.0, 2.0]
     assert spectrum.y.tolist() == [1.0, 2.0]
+
+
+def test_trim_preserves_measured_x_coordinates(tmp_path):
+    path = tmp_path / "measured.txt"
+    path.write_text("100.8 4\n102.1 8\n103.7 12\n", encoding="utf-8")
+
+    for spectrum in (read_spectrum(path, trim_start=1), read_spectrum(path).trimmed(1)):
+        assert spectrum.x.tolist() == [102.1, 103.7]
+        assert spectrum.y.tolist() == [8, 12]

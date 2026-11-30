@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import tempfile
 import zipfile
 
 import yaml
@@ -395,7 +396,10 @@ def _write_project_marker(settings: ProjectSettings) -> Path:
             "initialized_at": utc_now_iso(),
             "version": "0.2.0",
         }
-        marker_path.write_text(yaml.dump(marker_content, allow_unicode=True, default_flow_style=False))
+        marker_path.write_text(
+            yaml.safe_dump(marker_content, allow_unicode=True, default_flow_style=False),
+            encoding="utf-8",
+        )
     return marker_path
 
 
@@ -420,14 +424,14 @@ def _write_project_readme(settings: ProjectSettings) -> Path:
 
 
 def _unique_destination(path: Path) -> Path:
-    if not path.exists():
+    if not path.exists() and not path.is_symlink():
         return path
     stem = path.stem
     suffix = path.suffix
     parent = path.parent
     for index in range(2, 10_000):
         candidate = parent / f"{stem}_{index}{suffix}"
-        if not candidate.exists():
+        if not candidate.exists() and not candidate.is_symlink():
             return candidate
     raise FileExistsError(f"Could not choose a unique destination for {path}")
 
@@ -831,7 +835,7 @@ def export_project_archive(
     include_metadata: bool = True,
 ) -> Path:
     ensure_project_structure(settings)
-    root = project_root(settings)
+    root = project_root(settings).resolve()
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     slug = sanitize_project_slug(settings.project_name or settings.system or root.name)
     if destination is None:
@@ -842,42 +846,46 @@ def export_project_archive(
             destination_path = destination_path / f"{slug}_backup_{timestamp}.zip"
     destination_path.parent.mkdir(parents=True, exist_ok=True)
 
-    with zipfile.ZipFile(destination_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        if include_metadata:
-            archive.writestr(
-                f"{root.name}/project_state.yaml",
-                yaml.safe_dump(
-                    portable_project_settings_dict(settings, root),
-                    allow_unicode=True,
-                    sort_keys=False,
-                ),
-            )
-        for path in sorted(root.rglob("*")):
-            if path.is_symlink():
-                continue
-            if not path.is_file() or path.resolve() == destination_path.resolve():
-                continue
-            # Exclude existing snapshots to prevent recursive packaging
-            if path.parent.name == "versions" and path.suffix == ".zip":
-                continue
-            archive.write(path, f"{root.name}/{path.relative_to(root)}")
-        for field_name, value in _registered_artifact_fields(settings).items():
-            path = Path(value).expanduser()
-            if not path.exists():
-                continue
-            try:
-                path.relative_to(root)
-                continue
-            except ValueError:
+    with tempfile.NamedTemporaryFile(dir=destination_path.parent, suffix=".tmp", delete=False) as temp:
+        temp_path = Path(temp.name)
+    try:
+        excluded = {temp_path.resolve(), destination_path.resolve()}
+        with zipfile.ZipFile(temp_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            if include_metadata:
+                archive.writestr(
+                    f"{root.name}/project_state.yaml",
+                    yaml.safe_dump(
+                        portable_project_settings_dict(settings, root),
+                        allow_unicode=True,
+                        sort_keys=False,
+                    ),
+                )
+            for path in sorted(root.rglob("*")):
+                if path.is_symlink():
+                    continue
+                if not path.is_file() or path.resolve() in excluded:
+                    continue
+                # Exclude existing snapshots to prevent recursive packaging
+                if path.parent.name == "versions" and path.suffix == ".zip":
+                    continue
+                archive.write(path, f"{root.name}/{path.relative_to(root)}")
+            for field_name, value in _registered_artifact_fields(settings).items():
+                path = Path(value).expanduser()
+                if not path.is_absolute() and not path.exists():
+                    path = root / path
+                path = path.resolve()
+                if path.is_relative_to(root) or path in excluded:
+                    continue
+                archive_name = f"{root.name}/_registered_external/{field_name}/{path.name}"
                 if path.is_file():
-                    archive.write(path, f"{root.name}/_registered_external/{field_name}/{path.name}")
+                    archive.write(path, archive_name)
                 elif path.is_dir():
                     for child in sorted(path.rglob("*")):
-                        if child.is_file():
-                            archive.write(
-                                child,
-                                f"{root.name}/_registered_external/{field_name}/{path.name}/{child.relative_to(path)}",
-                            )
+                        if child.is_file() and child.resolve() not in excluded:
+                            archive.write(child, f"{archive_name}/{child.relative_to(path)}")
+        os.replace(temp_path, destination_path)
+    finally:
+        temp_path.unlink(missing_ok=True)
     return destination_path
 
 
@@ -1308,23 +1316,26 @@ def scan_project_artifacts(settings: ProjectSettings) -> list[ArtifactRecord]:
     # 扫描版本快照目录
     snapshots_dir = root / "versions"
     if snapshots_dir.exists():
-        for snapshot_file in sorted(snapshots_dir.glob("*.zip"), key=lambda p: p.stat().st_mtime, reverse=True):
+        snapshots = []
+        for snapshot_file in snapshots_dir.glob("*.zip"):
             try:
                 stat = snapshot_file.stat()
-                mtime = datetime.fromtimestamp(stat.st_mtime)
-                records.append(
-                    ArtifactRecord(
-                        artifact_type="snapshot",
-                        category="snapshots",
-                        path=str(snapshot_file),
-                        generation_time=mtime.isoformat(),
-                        size_bytes=stat.st_size,
-                        source_module="ProjectManager",
-                        status=ArtifactStatus.VALID.value,
-                        detail="项目快照",
-                    )
+                modified = datetime.fromtimestamp(stat.st_mtime)
+            except (OSError, OverflowError, ValueError):
+                continue  # The snapshot may be missing or have an unreadable timestamp.
+            snapshots.append((stat.st_mtime, snapshot_file, stat.st_size, modified))
+        for _, snapshot_file, size, modified in sorted(snapshots, key=lambda item: item[0], reverse=True):
+            records.append(
+                ArtifactRecord(
+                    artifact_type="snapshot",
+                    category="snapshots",
+                    path=str(snapshot_file),
+                    generation_time=modified.isoformat(),
+                    size_bytes=size,
+                    source_module="ProjectManager",
+                    status=ArtifactStatus.VALID.value,
+                    detail="项目快照",
                 )
-            except Exception as e:
-                pass
+            )
 
     return records

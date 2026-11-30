@@ -188,12 +188,13 @@ def integrate_by_config(y_data: Iterable[float], config: dict, *, mode: str = "a
     data = np.asarray(list(y_data), dtype=float)
     result = {}
     for species, info in config.items():
-        start = int(info["Start"])
-        end = int(info["End"])
-        segment = data[start : end + 1]
-        if segment.size == 0:
+        left = max(0, int(info["Start"]))
+        right = min(len(data) - 1, int(info["End"]))
+        if left > right:
             result[species] = 0.0
-        elif mode == "height":
+            continue
+        segment = data[left : right + 1]
+        if mode == "height":
             result[species] = float(np.max(segment))
         else:
             result[species] = float(_np_trapezoid(segment, dx=0.01))

@@ -74,7 +74,8 @@ def test_cli_formula_outputs_json():
     assert payload["nominal_mass"] == 74
 
 
-def test_cli_pie_writes_csv_and_curve_json(tmp_path):
+@pytest.mark.parametrize("method_options", [[], ["--integration-method", "gaussian"]])
+def test_cli_pie_writes_csv_and_curve_json(tmp_path, method_options):
     _write_spectrum(tmp_path / "11.0eV" / "spectrum.txt", energy=11.0, temperature=300, io=10, scale=1)
     _write_spectrum(tmp_path / "12.0eV" / "spectrum.txt", energy=12.0, temperature=300, io=10, scale=2)
     peaks = tmp_path / "peaks.csv"
@@ -90,6 +91,7 @@ def test_cli_pie_writes_csv_and_curve_json(tmp_path):
         str(tmp_path),
         "--manual-peak-path",
         str(peaks),
+        *method_options,
         "--no-gaussian",
         "--photon-mode",
         "off",
@@ -116,6 +118,8 @@ def test_cli_pie_writes_csv_and_curve_json(tmp_path):
     assert curves[curve_key]["mz"] == pytest.approx(22.0)
     assert curves[curve_key]["mz_rounded"] == 22
     assert curves[curve_key]["intensities"] == [12.0, 24.0]
+    assert manifest["parameters"]["integration_method"] == "sum_counts"
+    assert set(df["integration_method"]) == {"sum_counts"}
     assert manifest["analysis_type"] == "pie"
     assert manifest["data_summary"]["curve_count"] == 1
     assert evidence[curve_key]["confidence_level"] == "unfitted"
@@ -129,7 +133,8 @@ def test_cli_pie_fit_pics_requires_database(tmp_path):
     assert "Traceback" not in result.stderr
 
 
-def test_cli_temperature_writes_csv_and_curve_json(tmp_path):
+@pytest.mark.parametrize("method_options", [[], ["--integration-method", "gaussian"]])
+def test_cli_temperature_writes_csv_and_curve_json(tmp_path, method_options):
     _write_spectrum(tmp_path / "400.txt", energy=12.0, temperature=400, io=10, scale=1)
     _write_spectrum(tmp_path / "500.txt", energy=12.0, temperature=500, io=10, scale=2)
     peaks = tmp_path / "peaks.csv"
@@ -145,6 +150,7 @@ def test_cli_temperature_writes_csv_and_curve_json(tmp_path):
         str(tmp_path),
         "--manual-peak-path",
         str(peaks),
+        *method_options,
         "--no-gaussian",
         "--no-photon-normalize",
         "--output",
@@ -170,6 +176,8 @@ def test_cli_temperature_writes_csv_and_curve_json(tmp_path):
     assert curves[curve_key]["mz"] == pytest.approx(22.0)
     assert curves[curve_key]["mz_rounded"] == 22
     assert curves[curve_key]["areas"] == [12.0, 24.0]
+    assert manifest["parameters"]["integration_method"] == "sum_counts"
+    assert set(df["integration_method"]) == {"sum_counts"}
     assert manifest["analysis_type"] == "temperature"
     assert evidence[curve_key]["curve"]["point_count"] == 2
     assert "有效温度点少于 3 个" in report
@@ -230,3 +238,17 @@ def test_cli_temperature_rejects_zero_kr_without_exporting_results(tmp_path):
     assert "500" in result.stderr and "84" in result.stderr
     assert "Traceback" not in result.stderr
     assert not output_dir.exists()
+
+
+def test_cli_relative_output_uses_user_data_directory(tmp_path, monkeypatch):
+    from bl03u_masstool.core import runtime_paths
+    from bl03u_masstool.scripts import bl03u_cli
+
+    bundled = tmp_path / "bundle"
+    user_data = tmp_path / "user"
+    monkeypatch.setattr(runtime_paths, "REPO_ROOT", bundled)
+    monkeypatch.setenv("BL03U_USER_DATA_DIR", str(user_data))
+    relative = "output/formula.json"
+    assert bl03u_cli.main(["formula", "CO2", "--output", relative]) == 0
+    assert json.loads((user_data / relative).read_text())["formula"] == "CO2"
+    assert not (bundled / relative).exists()

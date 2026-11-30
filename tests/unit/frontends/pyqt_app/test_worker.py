@@ -7,7 +7,8 @@ import tempfile
 import zipfile
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import MagicMock, patch
+from threading import Event, Thread
+from unittest.mock import MagicMock
 
 # Set offscreen platform BEFORE importing PyQt6
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -16,7 +17,8 @@ import pytest
 
 pytest.importorskip("PyQt6")
 try:
-    from PyQt6.QtCore import Qt
+    from PyQt6 import sip
+    from PyQt6.QtCore import QCoreApplication, QEvent
     from PyQt6.QtWidgets import QApplication
 except ImportError as e:
     pytest.skip(f"PyQt6 display libraries not available: {e}", allow_module_level=True)
@@ -276,26 +278,61 @@ class TestExportWorker:
                 names = set(archive.namelist())
             assert not any(name.endswith("/project_state.yaml") for name in names)
 
-    def test_export_worker_on_cancel(self, qapp):
-        """Test on_cancel cleanup removes staging directory."""
-        with TemporaryDirectory() as tmpdir:
-            settings = ProjectSettings(
-                output_dir=tmpdir,
-                project_name="test",
-                system="test",
-            )
-            export_path = Path(tmpdir) / "export.zip"
-            worker = ExportWorker(settings, export_path)
+    def test_export_worker_cancel_during_write(self, qapp, tmp_path, monkeypatch):
+        destination = tmp_path / "export.zip"
+        destination.write_bytes(b"previous archive")
+        staging = tmp_path / "export.zip.tmp.zip"
+        worker = ExportWorker(ProjectSettings(), destination)
+        worker.cancelled = MagicMock()
+        writing, finish = Event(), Event()
 
-            # Create mock staging directory
-            staging = export_path.with_name(f"{export_path.name}.tmp.zip")
-            staging.write_text("test")
+        def export(_settings, path, **kwargs):
+            with path.open("wb") as handle:
+                writing.set()
+                assert finish.wait(5)
+                handle.write(b"new archive")
+            return path
 
-            assert staging.exists()
+        monkeypatch.setattr("bl03u_masstool.frontends.pyqt_app.worker.export_project_archive", export)
+        thread = Thread(target=worker.run)
+        thread.start()
+        try:
+            assert writing.wait(5)
+            worker.cancel()
+            assert staging.is_file()
+        finally:
+            finish.set()
+            thread.join(5)
+        worker.cancelled.emit.assert_called_once_with()
+        assert not staging.exists()
+        assert destination.read_bytes() == b"previous archive"
 
-            # Cancel should clean up staging
-            worker.on_cancel()
-            assert not staging.exists()
+    def test_export_worker_replace_failure_preserves_destination(self, qapp, tmp_path, monkeypatch):
+        destination = tmp_path / "export.zip"
+        destination.write_bytes(b"previous archive")
+        worker = ExportWorker(ProjectSettings(output_dir=str(tmp_path)), destination)
+        worker.error = MagicMock()
+
+        def fail_replace(staging, target):
+            assert staging.is_file() and target == destination
+            raise PermissionError("replacement failed")
+
+        monkeypatch.setattr(Path, "replace", fail_replace)
+        worker.run()
+        worker.error.emit.assert_called_once_with("Export failed: replacement failed")
+        assert destination.read_bytes() == b"previous archive"
+        assert not (tmp_path / "export.zip.tmp.zip").exists()
+
+    def test_pre_cancelled_export_discards_staging_when_run(self, qapp, tmp_path):
+        staging = tmp_path / "export.zip.tmp.zip"
+        staging.write_bytes(b"unfinished")
+        worker = ExportWorker(ProjectSettings(), tmp_path / "export.zip")
+        worker.cancelled = MagicMock()
+        worker.cancel()
+        assert staging.exists()
+        worker.run()
+        worker.cancelled.emit.assert_called_once_with()
+        assert not staging.exists()
 
 
 class TestImportWorker:
@@ -427,31 +464,42 @@ class TestWorkerManager:
         # Should not raise
         manager.cancel()
 
-    def test_manager_cleanup_sets_none(self, qapp):
-        """Test _cleanup properly resets worker and thread references."""
-        with TemporaryDirectory() as tmpdir:
-            settings = ProjectSettings(
-                output_dir=tmpdir,
-                project_name="test",
-                system="test",
-            )
-            ensure_project_structure(settings)
+    @pytest.mark.parametrize(
+        ("signal", "args"), [("finished", (None,)), ("error", ("error",)), ("cancelled", ())]
+    )
+    def test_replacement_survives_queued_terminal_signal(self, qapp, signal, args):
+        emitted, started = Event(), Event()
 
-            manager = WorkerManager()
-            worker = SnapshotWorker(settings, "test")
+        class OldWorker(ProjectWorker):
+            def run(self):
+                getattr(self, signal).emit(*args)
+                emitted.set()
 
-            # Mock the thread
-            mock_thread = MagicMock()
-            mock_thread.isRunning.return_value = False
-            manager.current_thread = mock_thread
-            manager.current_worker = worker
+        class NewWorker(ProjectWorker):
+            def run(self):
+                started.set()
 
-            # Cleanup
-            manager._cleanup()
-
-            # Verify cleanup
-            assert manager.current_worker is None
-            assert manager.current_thread is None
+        manager = WorkerManager()
+        old, new = OldWorker(), NewWorker()
+        manager.run_worker(old)
+        old_thread = manager.current_thread
+        assert emitted.wait(5)  # The GUI hasn't dispatched the old signal yet.
+        manager.run_worker(new)
+        new_thread = manager.current_thread
+        try:
+            assert started.wait(5)
+            qapp.processEvents()
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            assert manager.current_worker is new
+            assert manager.current_thread is new_thread and manager.is_running()
+            assert sip.isdeleted(old) and sip.isdeleted(old_thread)
+        finally:
+            new.finished.emit(None)
+            assert new_thread.wait(5000)
+            qapp.processEvents()
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        assert manager.current_worker is manager.current_thread is None
+        assert sip.isdeleted(new) and sip.isdeleted(new_thread)
 
 
 class TestProgressDialog:

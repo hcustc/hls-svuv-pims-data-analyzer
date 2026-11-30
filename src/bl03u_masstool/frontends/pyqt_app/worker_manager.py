@@ -25,39 +25,30 @@ class WorkerManager(QObject):
         super().__init__(parent)
         self.current_worker: ProjectWorker | None = None
         self.current_thread: QThread | None = None
+        self._quit_connections = []
 
     def run_worker(self, worker: ProjectWorker):
         """Start a new worker (cancels any running worker first)."""
-        # Cancel any existing worker
-        if self.current_worker:
+        if self.current_worker is not None and self.current_thread is not None:
+            for connection in self._quit_connections:
+                QObject.disconnect(connection)
             self.current_worker.cancel()
-            if self.current_thread:
-                self.current_thread.quit()
-                self.current_thread.wait()
+            self.current_thread.quit()
+            self.current_thread.wait()
 
-        # Create new thread
-        self.current_thread = QThread()
+        thread = QThread()
+        self.current_thread = thread
         self.current_worker = worker
-
-        # Move worker to thread (important for Qt signal/slot mechanism)
-        worker.moveToThread(self.current_thread)
-
-        # Connect signals
-        # When thread starts, call worker.run()
-        self.current_thread.started.connect(worker.run)
-
-        # When worker finishes, clean up
-        worker.finished.connect(self._on_worker_finished)
-        worker.error.connect(self._on_worker_error)
-        worker.cancelled.connect(self._on_worker_cancelled)
-
-        # When worker finishes, stop the thread
-        worker.finished.connect(self.current_thread.quit)
-        worker.error.connect(self.current_thread.quit)
-        worker.cancelled.connect(self.current_thread.quit)
-
-        # Start the thread
-        self.current_thread.start()
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        self._quit_connections = [
+            signal.connect(thread.quit)
+            for signal in (worker.finished, worker.error, worker.cancelled)
+        ]
+        thread.finished.connect(worker.deleteLater)
+        thread.finished.connect(lambda: self._cleanup(worker, thread))
+        thread.finished.connect(thread.deleteLater)
+        thread.start()
 
     def cancel(self):
         """Cancel current worker if any."""
@@ -75,26 +66,13 @@ class WorkerManager(QObject):
         """Check if a worker is currently running."""
         return self.current_thread is not None and self.current_thread.isRunning()
 
-    def _on_worker_finished(self, result):
-        """Called when worker finishes successfully."""
-        self._cleanup()
-
-    def _on_worker_error(self, message):
-        """Called when worker encounters error."""
-        self._cleanup()
-
-    def _on_worker_cancelled(self):
-        """Called when worker is cancelled."""
-        self._cleanup()
-
-    def _cleanup(self):
-        """Clean up thread resources."""
-        if self.current_thread:
-            # Thread may have already quit due to signal connection
-            self.current_thread.quit()
-            self.current_thread.wait()
-            self.current_thread = None
-            self.current_worker = None
+    def _cleanup(self, worker: ProjectWorker, thread: QThread) -> None:
+        """Release references only if this completion still owns the manager."""
+        if self.current_worker is not worker or self.current_thread is not thread:
+            return
+        self.current_thread = None
+        self.current_worker = None
+        self._quit_connections = []
 
     def __del__(self):
         """Ensure thread is cleaned up on manager deletion."""

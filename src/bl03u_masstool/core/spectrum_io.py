@@ -24,7 +24,7 @@ class Spectrum:
         if start == 0:
             return self
         return Spectrum(
-            x=np.arange(start + 1, start + 1 + max(0, len(self.y) - start), dtype=float),
+            x=self.x[start:],
             y=self.y[start:],
             metadata_lines=self.metadata_lines,
             path=self.path,
@@ -129,7 +129,7 @@ def read_spectrum(
 
     if trim_start:
         trim_start = max(0, int(trim_start))
-        x = np.arange(trim_start + x_start, trim_start + x_start + max(0, len(y) - trim_start), dtype=float)
+        x = x[trim_start:]
         y = y[trim_start:]
 
     return Spectrum(x=x, y=y, metadata_lines=metadata, path=str(path))

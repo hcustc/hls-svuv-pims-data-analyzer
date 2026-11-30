@@ -154,6 +154,34 @@ def _normalize_integration_method(value: str | None, *, prefer_gaussian: bool | 
     )
 
 
+def _empty_temperature_dataframe() -> pd.DataFrame:
+    return pd.DataFrame(
+        columns=[
+            "temperature",
+            "file",
+            "io",
+            "photon_energy",
+            "light_source",
+            "reference_temperature",
+            "reference_source",
+            "mz",
+            "mz_rounded",
+            "species",
+            "raw_area",
+            "integration_method",
+            "photon_normalized_area",
+            "expansion_lambda",
+            "normalized_area",
+            "area",
+            "left_bound",
+            "right_bound",
+            "curve_class",
+            "curve_class_label",
+            "curve_class_reason",
+        ]
+    )
+
+
 def analyze_temperature_folder(
     folder: str | Path,
     *,
@@ -238,31 +266,7 @@ def analyze_temperature_folder(
         uses_filename_grouping = repeat_key is not None and repeat_key in filename_replicates
         spectra.append((temperature, path, spectrum, io_current, photon_energy, uses_filename_grouping))
     if not spectra:
-        return pd.DataFrame(
-            columns=[
-                "temperature",
-                "file",
-                "io",
-                "photon_energy",
-                "light_source",
-                "reference_temperature",
-                "reference_source",
-                "mz",
-                "mz_rounded",
-                "species",
-                "raw_area",
-                "integration_method",
-                "photon_normalized_area",
-                "expansion_lambda",
-                "normalized_area",
-                "area",
-                "left_bound",
-                "right_bound",
-                "curve_class",
-                "curve_class_label",
-                "curve_class_reason",
-            ]
-        )
+        return _empty_temperature_dataframe()
 
     if manual_peak_path:
         reference_peaks = peak_ranges_to_peaks(load_peak_ranges(manual_peak_path, calibration=calibration))
@@ -341,6 +345,8 @@ def analyze_temperature_folder(
                     "right_bound": peak.right_bound,
                 }
             )
+    if not rows:
+        return _empty_temperature_dataframe()
     result = pd.DataFrame(rows)
     normalized = _apply_temperature_normalization(
         result,
@@ -350,7 +356,7 @@ def analyze_temperature_folder(
         expansion_factors=expansion_factors,
     )
     if not normalized.empty:
-        normalized["file_count"] = normalized.groupby("temperature")["file"].transform("nunique")
+        normalized["file_count"] = normalized.groupby(["photon_energy", "temperature"])["file"].transform("nunique")
         fallback_mask = (
             (normalized["replicate_mode"].astype(str) != "off")
             &
@@ -487,16 +493,23 @@ def _apply_temperature_normalization(
             kr_rows = result[result["mz_rounded"].astype(int) == int(kr_mz)]
             if kr_rows.empty:
                 raise KrCorrectionError(f"Kr correction requested but m/z {kr_mz} is not present in peak ranges")
-            kr_rows = _select_kr_reference_peak_rows(kr_rows, kr_mz=kr_mz)
-            # pandas sums skip NaN; validate each selected reference first so
-            # another replicate cannot conceal a missing or invalid signal.
+            group_keys = ["temperature"]
+            multi_energy = "photon_energy" in result and result["photon_energy"].nunique() > 1
+            if multi_energy:
+                group_keys.insert(0, "photon_energy")
+                kr_rows = pd.concat([
+                    _select_kr_reference_peak_rows(group, kr_mz=kr_mz)
+                    for _, group in kr_rows.groupby("photon_energy")
+                ])
+            else:
+                kr_rows = _select_kr_reference_peak_rows(kr_rows, kr_mz=kr_mz)
+            # Validate before taking the mean, which would silently skip a missing replicate.
             _validate_kr_column(kr_rows, "photon_normalized_area", kr_mz=kr_mz, label="reference signal")
-            kr_by_temperature = kr_rows.groupby("temperature")["photon_normalized_area"].sum().sort_index()
-            aggregated = kr_by_temperature.rename("kr_signal").reset_index()
-            _validate_kr_column(aggregated, "kr_signal", kr_mz=kr_mz, label="summed reference signal")
-            kr_ref = float(kr_by_temperature.iloc[0])
-            lambda_by_temperature = kr_by_temperature / kr_ref
-            result["expansion_lambda"] = result["temperature"].map(lambda_by_temperature).astype(float)
+            means = kr_rows.groupby(group_keys)["photon_normalized_area"].mean().sort_index()
+            _validate_kr_column(means.rename("kr_signal").reset_index(), "kr_signal", kr_mz=kr_mz, label="mean reference signal")
+            reference = means.groupby(level="photon_energy").transform("first") if multi_energy else means.iloc[0]
+            factors = means / reference
+            result["expansion_lambda"] = factors.reindex(result.set_index(group_keys).index).to_numpy()
         _validate_kr_column(result, "expansion_lambda", kr_mz=kr_mz, label="expansion factor")
         normalized = normalized / result["expansion_lambda"]
     else:
@@ -914,7 +927,7 @@ def _build_kr_expansion_factor_table(
         _validate_kr_column(kr_rows, "photon_normalized_area", kr_mz=kr_mz, label="calibration reference signal")
         grouped = (
             kr_rows.groupby(["photon_energy", "temperature"], as_index=False)["photon_normalized_area"]
-            .sum()
+            .mean()
             .sort_values(["photon_energy", "temperature"])
         )
         rows = []
@@ -926,7 +939,7 @@ def _build_kr_expansion_factor_table(
         return pd.DataFrame(rows)
 
     _validate_kr_column(kr_rows, "photon_normalized_area", kr_mz=kr_mz, label="calibration reference signal")
-    kr_by_temperature = kr_rows.groupby("temperature")["photon_normalized_area"].sum().sort_index()
+    kr_by_temperature = kr_rows.groupby("temperature")["photon_normalized_area"].mean().sort_index()
     return pd.DataFrame(_kr_expansion_rows_for_signal_series(kr_by_temperature, kr_mz=kr_mz))
 
 
@@ -947,7 +960,7 @@ def _kr_expansion_rows_for_signal_series(
         "kr_signal": kr_by_temperature.to_numpy(),
         "photon_energy": photon_energy,
     })
-    _validate_kr_column(signals, "kr_signal", kr_mz=kr_mz, label="summed calibration signal")
+    _validate_kr_column(signals, "kr_signal", kr_mz=kr_mz, label="mean calibration signal")
     reference_temperature = float(kr_by_temperature.index.min())
     reference_signal = float(kr_by_temperature.loc[reference_temperature])
     signals["expansion_lambda"] = signals["kr_signal"] / reference_signal
@@ -1206,7 +1219,10 @@ def build_temperature_curves(
     )
     area_agg = "mean" if replicate_mode != "sum" else "sum"
     group_keys = ["mz_rounded", "_temperature_peak_track", "temperature"]
-    working["file_count"] = working.groupby(group_keys)["file"].transform("nunique")
+    multi_energy = working["photon_energy"].nunique() > 1
+    if multi_energy:
+        group_keys.append("photon_energy")
+    working["file_count"] = working.groupby(group_keys, dropna=False)["file"].transform("nunique")
     if replicate_mode != "off":
         fallback_mask = (
             (working["file_count"] > 1)
@@ -1244,7 +1260,7 @@ def build_temperature_curves(
             if column in working:
                 aggregations[column] = (column, "first")
         prepared = (
-            working.groupby(group_keys, as_index=False)
+            working.groupby(group_keys, as_index=False, dropna=False)
             .agg(**aggregations)
             .sort_values(["mz_rounded", "_temperature_peak_track", "temperature"])
         )
@@ -1302,4 +1318,12 @@ def build_temperature_curves(
                 "curve_class_reason": classification["curve_class_reason"],
                 "rows": ordered,
             }
+            if multi_energy:
+                curves[curve_key]["by_energy"] = {
+                    float(energy): {
+                        "temperatures": rows["temperature"].astype(float).tolist(),
+                        "areas": rows["area"].astype(float).tolist(),
+                    }
+                    for energy, rows in ordered.groupby("photon_energy")
+                }
     return curves
