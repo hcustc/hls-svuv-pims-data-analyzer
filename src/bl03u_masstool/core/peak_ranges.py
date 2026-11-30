@@ -10,6 +10,7 @@ import yaml
 
 from .calibration import DEFAULT_CALIBRATION, Calibration
 from .peak_detection import Peak
+from .peak_sets import peak_coordinates
 from .spectrum_io import Spectrum, common_tof_axis
 
 
@@ -64,15 +65,19 @@ def load_scan_integration_peaks(path: str | Path, calibration: Calibration, spec
     Imported ranges without a declared coordinate system retain their original
     array-index convention. The measured TOF and calibrated mass stay in file units.
     """
-    path = Path(path)
-    manifest_path = path.with_suffix(".manifest.yaml")
-    offset = 0.0
-    if manifest_path.is_file():
-        with manifest_path.open(encoding="utf-8") as handle:
-            manifest = yaml.safe_load(handle) or {}
-        if manifest.get("peak_coordinates") == "file_tof":
-            offset = float(common_tof_axis(spectra)[0])
-    return peak_ranges_to_peaks(load_peak_ranges(path, calibration=calibration), time_offset=offset)
+    convention = peak_coordinates(path)
+    ranges = load_peak_ranges(path, calibration=calibration)
+    if convention == "array_index":
+        return peak_ranges_to_peaks(ranges)
+    axis = common_tof_axis(spectra)
+    peaks = peak_ranges_to_peaks(ranges, time_offset=round(axis[0]))
+    for item, peak in zip(ranges, peaks, strict=True):
+        if peak.left_bound < 0 or peak.right_bound >= len(axis):
+            raise ValueError(
+                f"Peak {item.label!r} window [{item.left_bound}, {item.right_bound}] "
+                f"is outside scan coverage [{axis[0]:g}, {axis[-1]:g}]"
+            )
+    return peaks
 
 
 def peak_ranges_to_peaks(ranges: list[PeakRange], *, time_offset: float = 0.0) -> list[Peak]:

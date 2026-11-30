@@ -53,15 +53,19 @@ def _normalized(y):
 
 def _quantum(y):
     """Recognize a count lattice, including after averaging or rescaling."""
-    if np.min(y) < 0:
+    levels = np.unique(y)
+    steps = np.diff(levels)
+    if not steps.size:
         return 0.0
-    positive = y[y > 0]
-    if not positive.size:
+    # A step must be resolvable above the roundoff of the normalized trace.
+    steps = steps[steps > 32 * np.finfo(float).eps * np.max(np.abs(levels))]
+    if not steps.size:
         return 0.0
-    unit = positive.min()
-    if unit < np.finfo(float).eps:
-        return 0.0
-    counts = positive / unit
+    span = levels[-1] - levels[0]
+    # The full span estimates the same spacing without amplifying the
+    # cancellation error of subtracting two adjacent high count levels.
+    unit = span / np.rint(span / steps.min())
+    counts = (levels - levels[0]) / unit
     return unit if np.allclose(counts, np.rint(counts), rtol=0, atol=1e-4) else 0.0
 
 
@@ -134,10 +138,11 @@ def estimate_width_model(y_data, *, time_offset=0.0) -> WidthModel:
     return _estimate_normalized(y, time_offset, noise, _quantum(y))
 
 
-def _adaptive_profiles(y, sigma):
+def _adaptive_profiles(y, sigma, variance=None):
     """Interpolate adjacent filter scales in log-width space, without segment seams."""
     scales = np.geomspace(sigma.min(), sigma.max(), max(1, 1 + int(np.ceil(np.log2(sigma.max() / sigma.min()) * 3))))
     matched, fine, background = np.zeros((3, len(y)))
+    variance_floor = np.zeros_like(y)
     position = np.log(sigma / scales[0]) / np.log(scales[1] / scales[0]) if len(scales) > 1 else 0.0
     for i, s in enumerate(scales):
         weight = np.clip(1 - np.abs(position - i), 0, 1)
@@ -148,7 +153,14 @@ def _adaptive_profiles(y, sigma):
         background += weight * gaussian_filter1d(base, s, mode="nearest")
         matched += weight * smooth
         fine += weight * gaussian_filter1d(y, (1 / 3) * s, mode="nearest")
-    return matched, fine, background
+        if variance is not None:
+            # Squaring Gaussian filter weights narrows their width by sqrt(2).
+            # Use the larger local variance for the matched and fine profiles;
+            # their respective effective bin counts are applied when scoring.
+            wide = gaussian_filter1d(variance, 0.75 * s / np.sqrt(2), mode="nearest")
+            narrow = gaussian_filter1d(variance, s / (3 * np.sqrt(2)), mode="nearest")
+            variance_floor += weight * np.maximum(wide, narrow)
+    return matched, fine, background, variance_floor
 
 
 def split_bounds(peaks, raw, model, start=0):
@@ -557,7 +569,17 @@ def _refine_peak_shapes(candidates, y, model, quantum, offset, start, calibratio
         peak.fwhm = float(FWHM * (left_width[i] + right_width[i]) / 2)
 
 
-def profile_candidates(raw, *, offset, start, calibration, min_snr, model=None, refine=True):
+def validated_count_variance(values, shape):
+    """Validate optional per-bin variance in squared input intensity units."""
+    if values is None:
+        return None
+    values = np.asarray(values, dtype=float)
+    if values.shape != shape or not np.isfinite(values).all() or np.any(values < 0):
+        raise ValueError("count variance must be finite, non-negative and match the spectrum shape")
+    return values
+
+
+def profile_candidates(raw, *, offset, start, calibration, min_snr, model=None, refine=True, count_variance=None):
     """Score one already-cropped trace. Peak bounds refer to the full input array."""
     if not np.isfinite(min_snr) or min_snr <= 0:
         raise ValueError("tof_min_snr must be positive and finite")
@@ -568,12 +590,19 @@ def profile_candidates(raw, *, offset, start, calibration, min_snr, model=None, 
     y = _normalized(raw)
     tof = offset + start + np.arange(len(y))
     noise = _local_noise(y, 24 * WidthModel().sigma(tof[-1]))
-    quantum = _quantum(y)
+    # Subtraction can leave an accidental lattice unrelated to either gross
+    # acquisition. Use its propagated variance whenever the counts are known.
+    quantum = _quantum(y) if count_variance is None else 0.0
+    variance = None
+    if count_variance is not None:
+        scale = np.max(np.abs(raw))
+        variance = count_variance / scale / scale
     series_calibration = calibration if model is None else None
     if model is None:
-        model = _estimate_normalized(y, tof[0], noise, quantum)
+        pilot_noise = noise if variance is None else np.maximum(noise, np.sqrt(variance))
+        model = _estimate_normalized(y, tof[0], pilot_noise, quantum)
     sigma = model.sigma(tof)
-    matched, fine, base = _adaptive_profiles(y, sigma)
+    matched, fine, base, variance_floor = _adaptive_profiles(y, sigma, variance)
     if not quantum:
         # In continuous background an opening follows downward excursions.
         # A local median removes this bias in the matched-filter statistic.
@@ -583,7 +612,7 @@ def profile_candidates(raw, *, offset, start, calibration, min_snr, model=None, 
         levels = np.median(windows, axis=1)
         base = np.maximum(base, np.interp(np.arange(len(y)), np.arange(len(levels)) * step, levels))
     n_eff = 2 * np.sqrt(np.pi) * 0.75 * sigma
-    noise = np.maximum(noise, np.sqrt(quantum * np.maximum(base, 0)))
+    noise = np.maximum(noise, np.sqrt(np.maximum(variance_floor, quantum * np.maximum(base, 0))))
 
     idx, snr, secondary = _peak_locations(
         matched, fine, base, sigma, noise, n_eff, quantum, min_snr, tof, series_calibration
@@ -627,15 +656,18 @@ def detect_peaks_tof(
     detection_min_idx=3000,
     time_offset=0.0,
     tof_min_snr=4.0,
+    count_variance=None,
 ) -> list[Peak]:
     """Detect TOF peaks in [start_idx, end_idx), reporting inclusive array bounds."""
     if calibration is None:
         calibration = Calibration()
     raw = _as_trace(y_data)
+    variance = validated_count_variance(count_variance, raw.shape)
     start = max(0, int(start_idx), int(detection_min_idx))
     end = len(raw) if end_idx is None else min(len(raw), max(0, int(end_idx)))
     candidates, model = profile_candidates(
-        raw[start:end], start=start, offset=time_offset, calibration=calibration, min_snr=tof_min_snr
+        raw[start:end], start=start, offset=time_offset, calibration=calibration, min_snr=tof_min_snr,
+        count_variance=None if variance is None else variance[start:end],
     )
     peaks = [item.peak for item in candidates]
     if len(peaks) > 1:

@@ -13,7 +13,7 @@ from .peak_detection import detect_peaks_by_algorithm
 from .peak_sets import PeakSet, create_peak_set, verify_peak_set
 from .project_lifecycle import project_root
 from .project_settings import ProjectSettings
-from .spectrum_io import aligned_spectrum_matrix, list_spectrum_files, read_bl03u_txt
+from .spectrum_io import aligned_spectrum_matrix, common_tof_axis, list_spectrum_files, read_bl03u_txt
 
 ProgressCallback = Callable[[int, str], None]
 
@@ -88,7 +88,7 @@ def generate_project_peak_set(
         spectrum = read_bl03u_txt(files[0], trim_start=0)
         if not len(spectrum.y):
             raise ValueError("项目累计谱没有可用于寻峰的数值数据。")
-        time_offset = float(spectrum.x[0])
+        time_offset = float(common_tof_axis([spectrum])[0])
         peaks = detect_peaks_by_algorithm(
             spectrum.y,
             calibration=calibration,

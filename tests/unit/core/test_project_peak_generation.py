@@ -141,3 +141,15 @@ def test_joint_project_rejects_shifted_file_grids(tmp_path):
     settings = ProjectSettings(output_dir=str(tmp_path / "project"), sum_spectrum_folder=str(tmp_path))
     with pytest.raises(ValueError, match="different TOF grids"):
         generate_project_peak_set(settings)
+
+
+@pytest.mark.parametrize("start,step,error", [(100, 2, "unit-spaced"), (100.5, 1, "integer TOF origin")])
+def test_single_file_peak_set_rejects_unindexable_tof_grid(tmp_path, start, step, error):
+    import numpy as np
+
+    x = start + step * np.arange(40)
+    np.savetxt(tmp_path / "scan.txt", np.column_stack([x, x]), header="\n".join(["header"] * 10), comments="")
+    settings = ProjectSettings(output_dir=str(tmp_path / "project"), sum_spectrum_folder=str(tmp_path))
+    with pytest.raises(ValueError, match=error):
+        generate_project_peak_set(settings)
+    assert not (tmp_path / "project/analysis").exists()

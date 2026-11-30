@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import numpy as np
@@ -39,9 +39,10 @@ from bl03u_masstool.core.peak_range_assessment import (
     PeakRangeFitStatus,
     assess_peak_ranges,
 )
-from bl03u_masstool.core.peak_ranges import load_peak_ranges
+from bl03u_masstool.core.peak_ranges import PeakRange, load_peak_ranges
 from bl03u_masstool.core.peak_sets import (
     create_peak_set,
+    peak_coordinates,
     resolve_active_peak_file,
     verify_peak_set,
 )
@@ -50,7 +51,9 @@ from bl03u_masstool.core.project_peak_generation import spectrum_folder_fingerpr
 from bl03u_masstool.core.project_settings import load_factory_project_settings
 from bl03u_masstool.core.runtime_paths import resource_path
 from bl03u_masstool.core.spectrum_io import (
+    Spectrum,
     aligned_spectrum_matrix,
+    common_tof_axis,
     list_spectrum_files,
     read_bl03u_txt,
     read_folder_spectra,
@@ -131,6 +134,7 @@ class MainWindow(WorkspacePagesMixin, Ui_MainWindow, QMainWindow):
         self._peak_table_state_text = "当前卡峰范围尚未保存到项目"
         self._peak_candidate_origin = "workbench_manual"
         self._published_project_peak_file = ""
+        self._peak_table_coordinates = "file_tof"
         self._preview_peak_ranges = []
         self._peak_range_preview_path = ""
         self._peak_range_assessments: list[PeakRangeAssessment] = []
@@ -1778,6 +1782,7 @@ class MainWindow(WorkspacePagesMixin, Ui_MainWindow, QMainWindow):
             raise ValueError("谱图横坐标无效")
         self.current_plot_axis_x = axis_x_values
         self.current_plot_y = y_values
+        self._use_display_coordinates()
         self.current_plot_title = title
         self.current_plot_calibration = self.current_calibration()
         self.plot_x_min = float(np.nanmin(axis_x_values))
@@ -2117,7 +2122,6 @@ class MainWindow(WorkspacePagesMixin, Ui_MainWindow, QMainWindow):
         self._refresh_peak_table_project_state()
 
     def _mark_peak_table_project_saved(self, path: str) -> None:
-        self._clear_peak_range_assessment_state()
         self._peak_table_dirty = False
         self._peak_table_dirty_requires_confirm = False
         self._published_project_peak_file = path
@@ -2544,7 +2548,7 @@ class MainWindow(WorkspacePagesMixin, Ui_MainWindow, QMainWindow):
                 continue
 
             # 读取每一列的数据
-            for col in range(table.columnCount()):
+            for col, key in enumerate(data):
                 item = table.item(row, col)
                 value = item.text().strip() if item and item.text().strip() else ""
                 
@@ -2555,7 +2559,7 @@ class MainWindow(WorkspacePagesMixin, Ui_MainWindow, QMainWindow):
                     except ValueError:
                         value = 0.0
                 
-                data[table.horizontalHeaderItem(col).text()].append(value)
+                data[key].append(value)
 
         df = pd.DataFrame(data)
         return df
@@ -3013,12 +3017,15 @@ class MainWindow(WorkspacePagesMixin, Ui_MainWindow, QMainWindow):
             )
             
             if file_path:
+                if self._peak_table_coordinates == "file_tof" and self.current_plot_x.size:
+                    common_tof_axis([Spectrum(self.current_plot_x, self.current_plot_y, [])])
                 if file_path.endswith('.csv'):
                     df.to_csv(file_path, index=False, encoding='utf-8-sig')
                 elif file_path.endswith('.xlsx'):
                     df.to_excel(file_path, index=False)
                 else:
                     df.to_csv(file_path, index=False, encoding='utf-8-sig')
+                self._write_peak_ranges_manifest(Path(file_path), self._current_spectrum_source_manifest())
                 QMessageBox.information(self, "成功", "文件保存成功！")
         except Exception as e:
             QMessageBox.critical(self, "错误", f"保存文件时发生错误：{str(e)}")
@@ -3060,28 +3067,9 @@ class MainWindow(WorkspacePagesMixin, Ui_MainWindow, QMainWindow):
             )
             if not peak_ranges:
                 raise ValueError("卡峰文件中没有有效记录。")
-            assessments = assess_peak_ranges(
-                peak_ranges,
-                self.current_plot_x,
-                self.current_plot_y,
-                calibration=self.current_calibration(),
-            )
-            records = [
-                {
-                    "label": item.label,
-                    "peak_index": item.peak_index,
-                    "mz": item.mz,
-                    "intensity": assessment.peak_intensity or 0.0,
-                    "left_bound": item.left_bound,
-                    "right_bound": item.right_bound,
-                }
-                for item, assessment in zip(peak_ranges, assessments, strict=False)
-            ]
-            self._load_peak_records_into_table(records)
-            self._preview_peak_ranges = list(peak_ranges)
-            self._peak_range_preview_path = str(path)
+            self._show_imported_peak_ranges(peak_ranges, path)
             self._set_peak_range_display_mode("all", persist=False)
-            self._set_peak_range_assessments(assessments)
+            self._refresh_peak_range_assessment()
             self._mark_peak_table_dirty(
                 f"正在临时预览：{Path(path).name}；确认后可保存到项目",
                 require_confirm=True,
@@ -3321,6 +3309,7 @@ class MainWindow(WorkspacePagesMixin, Ui_MainWindow, QMainWindow):
         if self.current_plot_x.size == 0 or self.current_plot_y.size == 0:
             raise ValueError("请先打开原始谱图，再将卡峰范围保存到项目。")
 
+        common_tof_axis([Spectrum(self.current_plot_x, self.current_plot_y, [])])
         source = self._current_spectrum_source_manifest()
         path_text = str(source.get("path") or "").strip()
         source_mode = str(source.get("mode") or "").strip()
@@ -3369,7 +3358,7 @@ class MainWindow(WorkspacePagesMixin, Ui_MainWindow, QMainWindow):
         return {
             "version": 1,
             "peak_file": peak_file.name,
-            "peak_coordinates": "file_tof",
+            "peak_coordinates": self._peak_table_coordinates,
             "source": source,
             "created_from": {
                 "tool": "spectrum_workbench",
@@ -3518,6 +3507,7 @@ class MainWindow(WorkspacePagesMixin, Ui_MainWindow, QMainWindow):
                     f"当前为：{saved.manual_peak_file}"
                 )
             self._sync_project_manual_peak_file_to_ui(saved)
+            self._clear_peak_range_assessment_state()
             self._mark_peak_table_project_saved(str(output_path))
             self._preview_peak_ranges = load_peak_ranges(
                 output_path,
@@ -3594,23 +3584,9 @@ class MainWindow(WorkspacePagesMixin, Ui_MainWindow, QMainWindow):
                 source_loaded, source_message = self._restore_spectrum_from_peak_manifest(
                     manifest
                 )
-            ranges = [
-                {
-                    "label": peak_range.label,
-                    "peak_index": peak_range.peak_index,
-                    "mz": peak_range.mz,
-                    "intensity": 0.0,
-                    "left_bound": peak_range.left_bound,
-                    "right_bound": peak_range.right_bound,
-                }
-                for peak_range in peak_ranges
-            ]
-            self._load_peak_records_into_table(ranges)
-            self.update_plot()
+            self._show_imported_peak_ranges(peak_ranges, peak_file)
             self.update_peak_navigation_state()
             self._mark_peak_table_project_saved(str(peak_file))
-            self._preview_peak_ranges = list(peak_ranges)
-            self._peak_range_preview_path = str(peak_file)
             self._refresh_peak_range_assessment()
             self.update_plot()
             if self._valid_peak_rows():
@@ -3729,8 +3705,39 @@ class MainWindow(WorkspacePagesMixin, Ui_MainWindow, QMainWindow):
             return True, "谱图已恢复，但源数据指纹与保存时不同，请复核卡峰范围。"
         return True, ""
 
+    def _show_imported_peak_ranges(self, ranges: list[PeakRange], path: str | Path) -> None:
+        convention = peak_coordinates(path)
+        self._load_peak_records_into_table([asdict(item) for item in ranges])
+        self._preview_peak_ranges = list(ranges)
+        self._peak_range_preview_path = str(path)
+        self._peak_table_coordinates = convention
+        self._use_display_coordinates()
+
+    def _use_display_coordinates(self) -> None:
+        """Move imported indices to file TOF once the acquisition origin is known."""
+        if self._peak_table_coordinates != "array_index" or not self.current_plot_x.size:
+            return
+        axis = common_tof_axis([Spectrum(self.current_plot_x, self.current_plot_y, [])])
+        origin = round(axis[0]) - getattr(self, "_plotted_trim_start", 0)
+        self._updating_peak_table = True
+        try:
+            for row in range(self.peakData.rowCount()):
+                for column in (1, 4, 5):
+                    value = self._table_float(row, column)
+                    if value is not None:
+                        self.peakData.item(row, column).setText(f"{value + origin:.2f}")
+        finally:
+            self._updating_peak_table = False
+        self._preview_peak_ranges = [
+            replace(item, peak_index=item.peak_index + origin, left_bound=item.left_bound + origin,
+                    right_bound=item.right_bound + origin)
+            for item in self._preview_peak_ranges
+        ]
+        self._peak_table_coordinates = "file_tof"
+
     def _load_peak_records_into_table(self, records: list[dict]) -> None:
         self._clear_peak_range_assessment_state()
+        self._peak_table_coordinates = "file_tof"
         self._updating_peak_table = True
         try:
             self.peakData.setRowCount(0)

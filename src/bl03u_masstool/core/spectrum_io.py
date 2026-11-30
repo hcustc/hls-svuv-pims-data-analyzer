@@ -185,6 +185,8 @@ def common_tof_axis(spectra: list[Spectrum]) -> np.ndarray:
     axis = spectra[0].x[:length]
     if len(axis) != length or not np.isfinite(axis).all() or not np.allclose(np.diff(axis), 1, rtol=0, atol=1e-8):
         raise ValueError("joint detection requires a unit-spaced TOF axis")
+    if abs(axis[0] - round(axis[0])) > 1e-6:
+        raise ValueError("file_tof coordinates require an integer TOF origin")
     if any(not np.array_equal(axis, s.x[:length]) for s in spectra[1:]):
         raise ValueError("spectra have different TOF grids")
     return axis

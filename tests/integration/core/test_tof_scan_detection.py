@@ -30,7 +30,7 @@ def test_auto_scan_integrates_transient_absent_from_highest_setting(tmp_path, sc
         photon_normalize=False,
         integration_method="sum_counts",
     )
-    assert set(frame.reference_source) == {"joint"}
+    assert set(frame.reference_source) == ({"joint_sum"} if scan == "pie" else {"joint"})
     assert len(frame) == 6
     np.testing.assert_allclose(sorted(set(frame.mz)), [251, 441], atol=0.2)
     weak = frame[frame.mz > 400]
@@ -85,3 +85,61 @@ def test_default_single_temperature_reference_keeps_file_offset(tmp_path):
         tmp_path, calibration=Calibration(0, 1, 0), detection_min_idx=0, photon_normalize=False
     )
     assert frame.mz.tolist() == pytest.approx([4210])
+
+
+def _write_pie_counts(path, energy, counts):
+    header = [f"Energy:{energy} eV", "IO:1 nA", "Time:1 s"] + ["header"] * 7
+    np.savetxt(path, counts, header="\n".join(header), comments="")
+
+
+@pytest.mark.parametrize("mode,n_samples", [("off", 1), ("off", 2), ("mean", 2), ("sum", 2)])
+def test_pie_auto_detection_keeps_gross_count_noise_after_blank_subtraction(tmp_path, mode, n_samples):
+    from bl03u_masstool.core.pie_analysis import _group_spectra_by_energy, _raw_detection_variances
+
+    x = np.arange(500)
+    sample = 100 + np.rint(150 * np.exp(-0.5 * ((x - 290) / 3) ** 2))
+    sample[120:125] += 1
+    for i in range(n_samples):
+        _write_pie_counts(tmp_path / f"sample{i}.txt", 10, sample)
+    for i in range(5):
+        blank = np.full(len(x), 100)
+        blank[20] += 1
+        blank[30] += i < 3
+        _write_pie_counts(tmp_path / f"blank{i}.txt", 10, blank)
+
+    # Averaging five blanks leaves fractional values. Separate sample rows
+    # reuse those same measurements, while a replicate mean scales both terms.
+    groups = _group_spectra_by_energy(
+        tmp_path, suffixes=(".txt",), recursive=False, energy_decimals=1, light_source="io", replicate_mode=mode,
+    )
+    factor = n_samples if mode == "sum" else 1
+    np.testing.assert_allclose(groups[0]["raw_spectrum"].y[[20, 30]], factor * np.array([-1, -0.6]))
+    row_var, sum_var = _raw_detection_variances(groups, len(x))
+    sample_count = groups[0]["file_count"]
+    np.testing.assert_allclose(row_var[:, 10], factor**2 * (100 / sample_count + 100 / 5))
+    divisor = n_samples**2 if mode == "mean" else 1
+    assert sum_var[10] == pytest.approx((n_samples * 100 + n_samples**2 * 100 / 5) / divisor)
+    frame = analyze_pie_folder(tmp_path, detection_min_idx=0, calibration=Calibration(0, 1, 0), replicate_mode=mode)
+    assert frame.background_subtracted.all()
+    assert len(frame) == len(groups)
+    np.testing.assert_allclose(frame.mz, 291, atol=0.2)
+
+
+def test_pie_joint_reference_energy_follows_localized_source_after_target_filter(tmp_path):
+    x = np.arange(1200)
+    scans = np.random.default_rng(405).normal(0, 1, (24, len(x)))
+    scans += 0.95 * np.exp(-0.5 * ((x - 350) / 3) ** 2)
+    scans[2] += 5 * np.exp(-0.5 * ((x - 700) / 3) ** 2)
+    for row, counts in enumerate(scans):
+        _write_pie_counts(tmp_path / f"row{row}.txt", 8 + row / 10, counts)
+    frame = analyze_pie_folder(tmp_path, detection_min_idx=0, calibration=Calibration(0, 1, 0))
+    localized = frame[np.abs(frame.mz - 701) < 3]
+    summed = frame[np.abs(frame.mz - 351) < 3]
+    assert len(localized) == len(summed) == 24
+    assert set(localized.reference_source) == {"joint_row"}
+    assert set(localized.reference_energy) == {8.2}
+    assert set(summed.reference_source) == {"joint_sum"}
+    assert set(summed.reference_energy) == {10.3}
+    filtered = analyze_pie_folder(tmp_path, detection_min_idx=0, calibration=Calibration(0, 1, 0),
+                                  target_mz_values=[localized.mz.iloc[0]])
+    assert set(filtered.reference_energy) == {8.2}

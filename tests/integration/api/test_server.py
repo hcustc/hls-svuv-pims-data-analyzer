@@ -148,7 +148,8 @@ def test_invalid_peak_detection_parameters_return_bad_request(monkeypatch):
 def test_spectrum_upload_temp_file_is_removed(monkeypatch, filename, suffix):
     paths: list[Path] = []
 
-    def fake_read_bl03u_txt(path):
+    def fake_read_bl03u_txt(path, *, trim_start):
+        assert trim_start == 0
         temp_path = Path(path)
         assert temp_path.exists()
         paths.append(temp_path)
@@ -167,6 +168,22 @@ def test_spectrum_upload_temp_file_is_removed(monkeypatch, filename, suffix):
     assert paths
     assert paths[0].suffix == suffix
     assert not paths[0].exists()
+
+
+def test_uploaded_peak_windows_index_the_full_read_spectrum():
+    client = _client()
+    x = np.arange(4300)
+    counts = np.rint(60 * np.exp(-0.5 * ((x - 4175) / 3) ** 2))
+    body = ("header\n" * 10 + "\n".join(map(str, counts))).encode()
+    read = client.post("/spectrum/read", content=body)
+    peaks = client.post("/spectrum/peaks", params={"a": 0, "b": 1, "c": 0}, content=body)
+    assert read.status_code == peaks.status_code == 200
+    spectrum = read.json()
+    peak, = peaks.json()["peaks"]
+    assert len(spectrum["x"]) == len(spectrum["y"]) == len(counts)
+    assert peak["left_bound"] <= peak["index"] <= peak["right_bound"] < len(counts)
+    assert spectrum["x"][peak["index"]] == pytest.approx(peak["time"])
+    assert spectrum["y"][peak["index"]] == peak["intensity"] == 60
 
 
 @pytest.mark.parametrize("override", [None, "legacy", "prominence", "cwt", "ensemble", "adaptive"])

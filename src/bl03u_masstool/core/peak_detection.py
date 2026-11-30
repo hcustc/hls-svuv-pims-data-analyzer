@@ -11,6 +11,16 @@ from scipy.optimize import OptimizeWarning, curve_fit
 from .calibration import DEFAULT_CALIBRATION, Calibration
 from .config import DEFAULT_PEAK_ALGORITHM, normalize_peak_algorithm
 
+_RETIRED_DETECTOR_OPTIONS = frozenset({
+    "threshold_end", "min_intensity", "nearby_peak_window", "duplicate_window",
+    "weak_tail_early_window", "weak_tail_late_window", "weak_tail_ratio",
+    "gaussian_window_max", "gaussian_boundary_scale", "boundary_padding",
+    "prominence_ratio", "smoothing_window", "smoothing_poly_order", "baseline_window",
+    "baseline_percentile", "min_peak_width", "max_peak_width", "cwt_snr_threshold",
+    "cwt_wavelet_max_width", "weak_tail_cutoff_idx", "vote_threshold",
+    "min_intensity_for_single_vote", "mz_tolerance",
+})
+
 
 @dataclass
 class GaussianFit:
@@ -173,15 +183,20 @@ def detect_peaks_by_algorithm(
     detection_min_idx: int = 3000,
     time_offset: float = 0.0,
     tof_min_snr: float = 4.0,
+    count_variance: np.ndarray | None = None,
     **deprecated_options: object,
 ) -> list[Peak]:
     """Detect peaks in array coordinates. Older configuration keys are ignored."""
     from .tof_peak_detection import detect_peaks_tof
 
+    for name in deprecated_options:
+        if name not in _RETIRED_DETECTOR_OPTIONS:
+            raise TypeError(f"detect_peaks_by_algorithm() got an unexpected keyword argument {name!r}")
     normalize_peak_algorithm(algorithm)
     return detect_peaks_tof(
         y_data, calibration=calibration, start_idx=start_idx, end_idx=end_idx,
         detection_min_idx=detection_min_idx, time_offset=time_offset, tof_min_snr=tof_min_snr,
+        count_variance=count_variance,
     )
 
 

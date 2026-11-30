@@ -4149,8 +4149,8 @@ def test_workbench_previews_external_peak_ranges_without_activating_project(
     peak_file = tmp_path / "candidate.csv"
     peak_file.write_text(
         "label,peak_index,mz,left_bound,right_bound\n"
-        "centered,100,100,90,110\n"
-        "shifted,135,140,132,148\n",
+        "centered,50,100,40,60\n"
+        "shifted,85,140,82,98\n",
         encoding="utf-8",
     )
     monkeypatch.setattr(
@@ -4223,7 +4223,7 @@ def test_workbench_previews_external_peak_ranges_without_activating_project(
 def test_editing_previewed_peak_clears_stale_assessment(qapp, tmp_path, monkeypatch):
     peak_file = tmp_path / "candidate.csv"
     peak_file.write_text(
-        "label,peak_index,mz,left_bound,right_bound\nP,100,100,90,110\n",
+        "label,peak_index,mz,left_bound,right_bound\nP,50,100,40,60\n",
         encoding="utf-8",
     )
     monkeypatch.setattr(
@@ -4442,12 +4442,13 @@ def test_workbench_save_peak_ranges_registers_project_manual_file(qapp, tmp_path
 
         source_file = project_dir / "raw_data" / "single.txt"
         source_file.parent.mkdir(parents=True)
-        source_file.write_text("tof intensity\n96 1\n100 20\n104 1\n196 1\n200 15\n204 1\n", encoding="utf-8")
+        axis = np.arange(96, 205)
+        np.savetxt(source_file, np.column_stack([axis, np.ones_like(axis)]), header="\n".join(["header"] * 10),
+                   comments="")
         window.tabWidget.setCurrentIndex(0)
         window.lineEdit.setText(str(source_file))
         window.x_axis_mode = "tof"
-        window.current_time_offset = 0.0
-        window.setup_plots(np.array([96.0, 100.0, 104.0, 196.0, 200.0, 204.0]), np.array([1.0, 20.0, 1.0, 1.0, 15.0, 1.0]))
+        window.plot_graph()
 
         rows = [
             ["CH4", "100.2", "16.03", "1200.0", "96.0", "104.0"],
@@ -5277,6 +5278,56 @@ def test_project_management_exposes_only_current_peak_ranges(qapp, tmp_path):
         assert window.datasource_row_status_labels["manual_peak"].text() == "✓ 当前"
         assert verify_peak_set(project_dir, first).exists()
         assert verify_peak_set(project_dir, second).exists()
+    finally:
+        window.project_settings_manager.clear_project_path()
+        window.deleteLater()
+
+
+@pytest.mark.parametrize("open_before_spectrum", [False, True])
+def test_imported_array_windows_round_trip_through_workbench_project_save(
+    qapp, tmp_path, monkeypatch, open_before_spectrum,
+):
+    from bl03u_masstool.core.peak_ranges import load_scan_integration_peaks
+    from bl03u_masstool.core.spectrum_io import read_bl03u_txt
+
+    scan = tmp_path / "scan.txt"
+    axis = np.arange(4001, 4201)
+    np.savetxt(scan, np.column_stack([axis, axis]), header="\n".join(["header"] * 10), comments="")
+    external = tmp_path / "external.csv"
+    external.write_text("label,peak_index,mz,left_bound,right_bound\nA,30,10,28,32\n")
+    imported = import_peak_set(tmp_path, external)
+    ps = ProjectSettings(output_dir=str(tmp_path), active_peak_set_id=imported.peak_set_id,
+                         manual_peak_file=str(verify_peak_set(tmp_path, imported)))
+    monkeypatch.setattr(QtWidgets.QMessageBox, "question", lambda *args: QtWidgets.QMessageBox.StandardButton.Yes)
+    monkeypatch.setattr(QtWidgets.QMessageBox, "information", lambda *args: None)
+    exported = tmp_path / "export.csv"
+    monkeypatch.setattr("bl03u_masstool.frontends.pyqt_app.spectrum.workbench.ensure_output_dir", lambda *args: tmp_path)
+    monkeypatch.setattr(QtWidgets.QFileDialog, "getSaveFileName", lambda *args: (str(exported), "CSV"))
+    monkeypatch.setattr(QtWidgets.QMessageBox, "critical", lambda *args: pytest.fail(str(args[2])))
+    window = MainWindow()
+    try:
+        window.project_settings_manager.set_project_path(tmp_path)
+        window.project_settings_manager.set(ps)
+        if open_before_spectrum:
+            assert window.open_project_peak_ranges(settings=ps, show_feedback=False)
+            window.save()
+            manifest = yaml.safe_load(exported.with_suffix(".manifest.yaml").read_text())
+            assert manifest["peak_coordinates"] == "array_index"
+        window.lineEdit.setText(str(scan))
+        window.plot_graph(trim_start=10)
+        if not open_before_spectrum:
+            assert window.open_project_peak_ranges(settings=ps, show_feedback=False)
+        assert window.peakData.item(0, 4).text() == "4029.00"
+        window.save_peak_ranges_to_project()
+        saved = window.project_settings_manager.snapshot()
+        assert saved.active_peak_set_id != imported.peak_set_id
+        spectra = [read_bl03u_txt(scan, trim_start=0)]
+        before, = load_scan_integration_peaks(external, ps.to_calibration(), spectra)
+        after, = load_scan_integration_peaks(saved.manual_peak_file, ps.to_calibration(), spectra)
+        assert (after.index, after.left_bound, after.right_bound) == (before.index, before.left_bound, before.right_bound)
+        window.save()
+        standalone, = load_scan_integration_peaks(exported, ps.to_calibration(), spectra)
+        assert standalone == after
     finally:
         window.project_settings_manager.clear_project_path()
         window.deleteLater()

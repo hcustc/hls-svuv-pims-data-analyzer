@@ -12,7 +12,7 @@ from scipy.stats import theilslopes
 from .calibration import Calibration
 from .config import PeakDetectionConfig
 from .peak_detection import Peak
-from .tof_peak_detection import Candidate, WidthModel, profile_candidates, split_bounds
+from .tof_peak_detection import Candidate, WidthModel, profile_candidates, split_bounds, validated_count_variance
 
 
 @dataclass
@@ -137,7 +137,7 @@ def _tracks(summed, members, n_points, model, drift):
     return tracks
 
 
-def _conditional_snr(trace, peak, model, neighbors, start, end):
+def _conditional_snr(trace, peak, model, neighbors, start, end, count_variance=None):
     """Test an extra line against a local slope and the flanks of known ions.
 
     Derivatives of each neighboring template absorb small changes in apex and width.
@@ -170,6 +170,8 @@ def _conditional_snr(trace, peak, model, neighbors, start, end):
     direction = independent / norm
     amplitude = residual @ direction
     se = np.linalg.norm(residual - amplitude * direction) / np.sqrt(dof)
+    if count_variance is not None:
+        se = max(se, np.sqrt(count_variance[lo:hi] @ (direction**2)) / scale)
     return float(amplitude / max(se, np.finfo(float).eps))
 
 
@@ -181,6 +183,8 @@ def detect_peaks_joint(
     peak_config: PeakDetectionConfig | None = None,
     start_idx=0,
     end_idx=None,
+    count_variance=None,
+    sum_count_variance=None,
 ) -> JointResult:
     """Detect persistent and transient ions on a common, unit-spaced TOF grid.
 
@@ -188,6 +192,8 @@ def detect_peaks_joint(
     continuum and noise. Only width- and shape-supported maxima can contribute
     localized evidence. Sum-only peaks need no single-row threshold crossing.
     Intensities are always in summed detector units, including row-only peaks.
+    Independent row variances add. Supply the summed variance explicitly when
+    rows share a blank acquisition.
     """
     if calibration is None:
         calibration = Calibration()
@@ -198,8 +204,15 @@ def detect_peaks_joint(
     start = max(0, int(start_idx), config.detection_min_idx)
     end = matrix.shape[1] if end_idx is None else max(0, min(matrix.shape[1], int(end_idx)))
     summed = matrix[:, start:end].sum(axis=0)
+    variances = validated_count_variance(count_variance, matrix.shape)
+    sum_variance = validated_count_variance(sum_count_variance, (matrix.shape[1],))
+    if sum_variance is None and variances is not None:
+        sum_variance = variances.sum(axis=0)
     kwargs = dict(start=start, offset=time_offset, calibration=calibration)
-    total, model = profile_candidates(summed, min_snr=config.tof_min_snr, **kwargs)
+    total, model = profile_candidates(
+        summed, count_variance=None if sum_variance is None else sum_variance[start:end],
+        min_snr=config.tof_min_snr, **kwargs,
+    )
     n = len(matrix)
     members = []
     drift = []
@@ -208,7 +221,8 @@ def detect_peaks_joint(
             total
             if n == 1
             else profile_candidates(
-                trace[start:end], model=model, min_snr=config.tof_min_snr / 1.6, refine=False, **kwargs
+                trace[start:end], model=model, min_snr=config.tof_min_snr / 1.6, refine=False,
+                count_variance=None if variances is None else variances[row, start:end], **kwargs,
             )[0]
         )
         drift.append(_row_drift(candidates, total, model) if n > 1 else (0.0, 0.0))
@@ -228,7 +242,10 @@ def detect_peaks_joint(
             tested = sorted(
                 (
                     (
-                        min(item.snr, _conditional_snr(matrix[row], item.peak, model, row_neighbors[row], start, end)),
+                        min(item.snr, _conditional_snr(
+                            matrix[row], item.peak, model, row_neighbors[row], start, end,
+                            None if variances is None else variances[row],
+                        )),
                         row,
                     )
                     for row, item in by_strength
@@ -250,7 +267,8 @@ def detect_peaks_joint(
             # Only rows supplying an accepted transient need full raw-profile fits.
             if source_row not in refined_rows:
                 fitted, _ = profile_candidates(
-                    matrix[source_row, start:end], model=model, min_snr=config.tof_min_snr / 1.6, **kwargs
+                    matrix[source_row, start:end], model=model, min_snr=config.tof_min_snr / 1.6,
+                    count_variance=None if variances is None else variances[source_row, start:end], **kwargs,
                 )
                 refined_rows[source_row] = {item.peak.index: item.peak for item in fitted}
             peak = refined_rows[source_row][peak.index]

@@ -696,6 +696,7 @@ def _group_spectra_by_energy(
             "normalize_by_light": bool(normalize_by_light),
             "_raw_sample_values": raw_stack,
             "_raw_blank_values": raw_blank_stack,
+            "_blank_paths": [item[0].resolve() for item in blank_items],
             "_sample_analysis_denominators": sample_analysis_denominators,
             "_blank_analysis_denominators": blank_analysis_denominators,
             "spectrum": Spectrum(
@@ -742,6 +743,32 @@ def _group_spectra_by_energy(
             ),
         })
     return sorted(groups, key=lambda x: x["energy"])
+
+
+def _raw_detection_variances(groups, length):
+    """Propagate gross Poisson counts through the raw replicate and blank weights."""
+    if not any(group["background_subtracted"] for group in groups):
+        return None, None
+    row_variances = []
+    covariance = np.zeros(length)
+    prior_blank_weights: dict[Path, float] = {}
+    for group in groups:
+        n = group["file_count"]
+        sample_weight = 1.0 if group["replicate_mode"] == "sum" else 1.0 / n
+        # The raw sample spectrum already includes one factor of its weight.
+        variance = sample_weight * np.maximum(group["raw_sample_spectrum"].y[:length], 0)
+        for path, counts in zip(group["_blank_paths"], group["_raw_blank_values"], strict=True):
+            weight = n * sample_weight / group["blank_file_count"]
+            blank = np.maximum(counts[:length], 0)
+            variance += weight**2 * blank
+            # A reused blank is one measurement. Its coefficients add before
+            # squaring in the sum, even if the samples are independent.
+            previous = prior_blank_weights.get(path, 0.0)
+            covariance += 2 * previous * weight * blank
+            prior_blank_weights[path] = previous + weight
+        row_variances.append(variance)
+    rows = np.stack(row_variances)
+    return rows, rows.sum(axis=0) + covariance
 
 
 def _poisson_peak_window_snr(group: dict, peak) -> float:
@@ -898,18 +925,25 @@ def _analyze_pie_sources(
         reference_peaks = load_scan_integration_peaks(
             manual_peak_path, calibration, [group["raw_spectrum"] for group in all_groups]
         )
-        reference_source = Path(manual_peak_path).name
+        references = [(peak, reference_group["energy"], Path(manual_peak_path).name) for peak in reference_peaks]
     elif len(all_groups) > 1:
         offset, matrix = aligned_spectrum_matrix([group["raw_spectrum"] for group in all_groups])
-        reference_peaks = detect_peaks_joint(
+        row_variance, sum_variance = _raw_detection_variances(all_groups, matrix.shape[1])
+        joint = detect_peaks_joint(
             matrix, time_offset=offset, calibration=calibration,
             peak_config=PeakDetectionConfig(detection_min_idx=detection_min_idx, tof_min_snr=tof_min_snr),
-        ).peaks
-        reference_source = "joint"
+            count_variance=row_variance, sum_count_variance=sum_variance,
+        )
+        references = [
+            (peak, reference_group["energy"], "joint_sum") if evidence.source_row is None else
+            (peak, all_groups[evidence.source_row]["energy"], "joint_row")
+            for peak, evidence in zip(joint.peaks, joint.evidence, strict=True)
+        ]
     else:
         # Estimate peak geometry on the raw trace so all normalization layers
         # integrate exactly the same samples.
         reference_spectrum = reference_group["raw_spectrum"]
+        _, variance = _raw_detection_variances(all_groups, len(reference_spectrum.y))
         reference_peaks = detect_peaks_by_algorithm(
             reference_spectrum.y,
             algorithm=algorithm,
@@ -919,15 +953,13 @@ def _analyze_pie_sources(
             end_idx=len(reference_spectrum.y),
             time_offset=float(reference_spectrum.x[0]) if len(reference_spectrum.x) else 0.0,
             detection_min_idx=detection_min_idx,
+            count_variance=variance,
         )
-        reference_source = "auto"
+        references = [(peak, reference_group["energy"], "auto") for peak in reference_peaks]
 
     if target_mz_values:
         target_set = {int(round(value)) for value in target_mz_values}
-        reference_peaks = [
-            peak for peak in reference_peaks
-            if int(round(peak.mz)) in target_set
-        ]
+        references = [ref for ref in references if int(round(ref[0].mz)) in target_set]
 
     if photon_normalize and photon_reference_mode not in {"first", "none"}:
         raise ValueError("photon_reference_mode must be 'first' or 'none'")
@@ -944,7 +976,7 @@ def _analyze_pie_sources(
     rows: list[dict] = []
     for folder_idx, folder, groups in grouped_sources:
         for group in groups:
-            for peak in reference_peaks:
+            for peak, reference_energy, reference_source in references:
                 analysis_area, actual_method = integrate_peak_with_method(
                     group["spectrum"].y,
                     peak,
@@ -1015,7 +1047,7 @@ def _analyze_pie_sources(
                     "replicate_warning": group.get("replicate_warning", ""),
                     "blank_file_count": group.get("blank_file_count", 0),
                     "background_subtracted": bool(group.get("background_subtracted", False)),
-                    "reference_energy": reference_group["energy"],
+                    "reference_energy": reference_energy,
                     "reference_source": reference_source,
                     "mz": peak.mz,
                     "mz_rounded": int(round(peak.mz)),

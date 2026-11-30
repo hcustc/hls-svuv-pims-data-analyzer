@@ -23,7 +23,7 @@ _ALLOWED_SUFFIXES = {
 def create_router(deps) -> APIRouter:
     router = APIRouter()
 
-    async def read_uploaded_spectrum(request: Request, filename: str, *, full_trace: bool = False):
+    async def read_uploaded_spectrum(request: Request, filename: str):
         content = await request.body()
         deps._check_upload_size(content)
         suffix = _ALLOWED_SUFFIXES.get(Path(filename).suffix.lower(), ".txt")
@@ -31,9 +31,7 @@ def create_router(deps) -> APIRouter:
             with tempfile.NamedTemporaryFile(suffix=suffix, delete_on_close=False) as handle:
                 handle.write(content)
                 handle.close()
-                if full_trace:
-                    return deps.read_bl03u_txt(handle.name, trim_start=0)
-                return deps.read_bl03u_txt(handle.name)
+                return deps.read_bl03u_txt(handle.name, trim_start=0)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -55,7 +53,7 @@ def create_router(deps) -> APIRouter:
     ):
         try:
             config = deps.load_peak_detection_config()
-            spectrum = await read_uploaded_spectrum(request, filename, full_trace=True)
+            spectrum = await read_uploaded_spectrum(request, filename)
             offset = float(spectrum.x[0]) if len(spectrum.x) else 0.0
             kwargs = config.to_peak_kwargs()
             if tof_min_snr is not None:

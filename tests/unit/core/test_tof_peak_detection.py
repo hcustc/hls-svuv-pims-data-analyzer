@@ -186,3 +186,23 @@ def test_factory_configs_and_project_settings_use_tof_default():
     for directory in (PROJECT_ROOT / "config", PROJECT_ROOT / "src/bl03u_masstool/resources/config"):
         assert load_peak_detection_config(directory / "peak_detection.yaml").algorithm == "tof_physics"
         assert load_project_settings(directory / "project.yaml").to_peak_detection_config().algorithm == "tof_physics"
+
+
+@pytest.mark.parametrize("negative", [False, True])
+def test_one_count_bump_on_a_count_lattice_has_finite_low_snr(negative):
+    y = np.full(256, 2.0)
+    y[120:123] = 3
+    if negative:
+        y[15] = -1
+    for scale in (1, 1 / 12, 0.1, 10):
+        candidates, _ = profile_candidates(
+            y * scale, offset=1, start=0, calibration=Calibration(), min_snr=0.1,
+        )
+        bump, = [c for c in candidates if 120 <= c.peak.index <= 122]
+        assert 0.1 < bump.snr < 2
+        assert detect_peaks_by_algorithm(y * scale, detection_min_idx=0) == []
+
+
+def test_dispatch_rejects_misspelled_detector_option():
+    with pytest.raises(TypeError, match="unexpected keyword argument 'tof_min_scr'"):
+        detect_peaks_by_algorithm([1, 2, 3], tof_min_scr=10)

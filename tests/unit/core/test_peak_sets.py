@@ -126,3 +126,91 @@ def test_legacy_peak_file_is_copied_once_and_reused_by_digest(tmp_path):
     assert verify_peak_set(project, first).parent == (
         project / "analysis" / "spectrum" / "manual_peaks" / "peak_sets"
     ).resolve()
+
+
+def _register_window(project, left, right):
+    return create_peak_set(
+        project, content=f"label,peak_index,mz,left_bound,right_bound\nA,102,10,{left},{right}\n".encode(),
+        extension="csv", label="window", origin="test", manifest={"peak_coordinates": "file_tof"},
+    )
+
+
+@pytest.mark.parametrize("damage", ["missing_manifest", "removed", "changed", "missing_registration_field"])
+def test_integration_requires_registered_coordinate_convention(tmp_path, damage):
+    import json
+
+    import yaml
+
+    from bl03u_masstool.core.calibration import Calibration
+    from bl03u_masstool.core.peak_ranges import load_scan_integration_peaks
+    from bl03u_masstool.core.peak_sets import peak_set_registry_path
+
+    record = _register_window(tmp_path, 100, 103)
+    path = verify_peak_set(tmp_path, record)
+    manifest = path.with_suffix(".manifest.yaml")
+    if damage == "missing_manifest":
+        manifest.unlink()
+    elif damage == "missing_registration_field":
+        registry = peak_set_registry_path(tmp_path)
+        data = json.loads(registry.read_text())
+        del data["peak_sets"][0]["metadata"]["peak_coordinates"]
+        registry.write_text(json.dumps(data))
+    else:
+        data = yaml.safe_load(manifest.read_text())
+        del data["peak_coordinates"]
+        if damage == "changed":
+            data["peak_coordinates"] = "array_index"
+        manifest.write_text(yaml.safe_dump(data))
+    with pytest.raises(ValueError, match="peak_coordinates"):
+        load_scan_integration_peaks(path, Calibration(), [])
+
+
+def test_unregistered_manual_csv_retains_array_indices(tmp_path):
+    from bl03u_masstool.core.calibration import Calibration
+    from bl03u_masstool.core.peak_ranges import load_scan_integration_peaks
+
+    path = tmp_path / "manual.csv"
+    path.write_text("mz,left_bound,right_bound\n10,2,4\n")
+    peak, = load_scan_integration_peaks(path, Calibration(), [])
+    assert (peak.left_bound, peak.right_bound) == (2, 4)
+
+
+def test_registered_alias_uses_verified_coordinates_and_migration_respects_them(tmp_path):
+    from bl03u_masstool.core.peak_sets import peak_coordinates
+
+    registered = _register_window(tmp_path, 100, 103)
+    path = verify_peak_set(tmp_path, registered)
+    alias = tmp_path / "alias.csv"
+    alias.symlink_to(path)
+    assert peak_coordinates(alias) == "file_tof"
+    copy = tmp_path / "manual.csv"
+    copy.write_bytes(path.read_bytes())
+    migrated = migrate_legacy_peak_file(tmp_path, copy)
+    assert migrated.peak_set_id != registered.peak_set_id
+    assert migrated.metadata["peak_coordinates"] == "array_index"
+    path.with_suffix(".manifest.yaml").unlink()
+    with pytest.raises(ValueError, match="peak_coordinates"):
+        peak_coordinates(alias)
+
+
+@pytest.mark.parametrize("origin,left,right,error", [
+    (100.5, 101, 103, "integer TOF origin"),
+    (100, 99, 103, "outside scan coverage"),
+    (100, 101, 105, "outside scan coverage"),
+    (100, 100, 104, None),
+])
+def test_registered_windows_use_common_inclusive_scan_coverage(tmp_path, origin, left, right, error):
+    import numpy as np
+
+    from bl03u_masstool.core.calibration import Calibration
+    from bl03u_masstool.core.peak_ranges import load_scan_integration_peaks
+    from bl03u_masstool.core.spectrum_io import Spectrum
+
+    path = verify_peak_set(tmp_path, _register_window(tmp_path, left, right))
+    spectra = [Spectrum(origin + np.arange(n), np.zeros(n), []) for n in (8, 5)]
+    if error:
+        with pytest.raises(ValueError, match=error):
+            load_scan_integration_peaks(path, Calibration(), spectra)
+    else:
+        peak, = load_scan_integration_peaks(path, Calibration(), spectra)
+        assert (peak.left_bound, peak.right_bound) == (0, 4)

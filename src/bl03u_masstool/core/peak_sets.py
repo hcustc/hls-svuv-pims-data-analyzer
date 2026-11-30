@@ -12,6 +12,7 @@ import yaml
 
 
 REGISTRY_VERSION = 1
+_PEAK_SET_DIRECTORY = Path("analysis/spectrum/manual_peaks/peak_sets")
 
 
 @dataclass(frozen=True)
@@ -28,7 +29,7 @@ class PeakSet:
 
 
 def peak_sets_directory(project_dir: str | Path) -> Path:
-    return Path(project_dir) / "analysis" / "spectrum" / "manual_peaks" / "peak_sets"
+    return Path(project_dir) / _PEAK_SET_DIRECTORY
 
 
 def peak_set_registry_path(project_dir: str | Path) -> Path:
@@ -124,7 +125,45 @@ def verify_peak_set(project_dir: str | Path, peak_set: PeakSet) -> Path:
     content = path.read_bytes()
     if len(content) != peak_set.size or hashlib.sha256(content).hexdigest() != peak_set.sha256:
         raise ValueError(f"卡峰集内容已被外部修改：{peak_set.label}")
+    expected = peak_set.metadata.get("peak_coordinates")
+    manifest = _read_peak_manifest(path)
+    if expected not in ("file_tof", "array_index") or manifest.get("peak_coordinates") != expected:
+        raise ValueError(f"Missing or inconsistent registered peak_coordinates: {path}")
     return resolved_path
+
+
+def _read_peak_manifest(path: Path) -> dict:
+    sidecar = path.with_suffix(".manifest.yaml")
+    if not sidecar.exists():
+        return {}
+    try:
+        manifest = yaml.safe_load(sidecar.read_text(encoding="utf-8"))
+    except yaml.YAMLError as exc:
+        raise ValueError(f"Invalid Peak Set manifest: {sidecar}") from exc
+    if not isinstance(manifest, dict):
+        raise ValueError(f"Invalid Peak Set manifest: {sidecar}")
+    return manifest
+
+
+def peak_coordinates(path: str | Path) -> str:
+    """Resolve a table's coordinate convention, verifying project-owned files first."""
+    path = Path(path)
+    # Recognize both an entry in the store and a caller's alias to that entry,
+    # even when the sidecar or registry has been removed.
+    path = path.parent.resolve() / path.name
+    depth = len(_PEAK_SET_DIRECTORY.parts)
+    for candidate in (path, path.resolve()):
+        if candidate.parent.parts[-depth:] != _PEAK_SET_DIRECTORY.parts:
+            continue
+        project = candidate.parents[depth]
+        record = get_peak_set(project, candidate.stem)
+        if record is None or verify_peak_set(project, record) != candidate:
+            raise ValueError(f"Missing Peak Set registration for {candidate}")
+        return record.metadata["peak_coordinates"]
+    convention = _read_peak_manifest(path).get("peak_coordinates", "array_index")
+    if convention not in ("file_tof", "array_index"):
+        raise ValueError(f"Unknown peak_coordinates for {path}: {convention!r}")
+    return convention
 
 
 def create_peak_set(
@@ -157,8 +196,14 @@ def create_peak_set(
     if peak_path.exists():
         raise FileExistsError(f"卡峰集版本已存在：{peak_path}")
 
-    peak_path.write_bytes(content)
     manifest_data = dict(manifest or {})
+    record_metadata = dict(metadata or {})
+    convention = manifest_data.setdefault("peak_coordinates", record_metadata.get("peak_coordinates", "array_index"))
+    if convention not in ("file_tof", "array_index"):
+        raise ValueError(f"Unknown peak_coordinates: {convention!r}")
+    if record_metadata.setdefault("peak_coordinates", convention) != convention:
+        raise ValueError("Peak Set metadata and manifest disagree on peak_coordinates")
+    peak_path.write_bytes(content)
     manifest_data.update(
         {
             "version": max(2, int(manifest_data.get("version", 1))),
@@ -186,7 +231,7 @@ def create_peak_set(
         size=len(content),
         created_at=created_at,
         origin=str(origin or "unknown"),
-        metadata=dict(metadata or {}),
+        metadata=record_metadata,
     )
     registry = _read_registry(project_path)
     registry["peak_sets"].append(asdict(record))
@@ -208,12 +253,8 @@ def import_peak_set(
     source_path = Path(source).expanduser()
     if not source_path.is_file():
         raise FileNotFoundError(f"卡峰文件不存在：{source_path}")
-    source_manifest_path = source_path.with_suffix(".manifest.yaml")
-    manifest: dict[str, Any] = {}
-    if source_manifest_path.is_file():
-        loaded = yaml.safe_load(source_manifest_path.read_text(encoding="utf-8"))
-        if isinstance(loaded, dict):
-            manifest = loaded
+    manifest = _read_peak_manifest(source_path)
+    manifest["peak_coordinates"] = peak_coordinates(source_path)
     manifest["imported_from"] = str(source_path)
     peak_count: int | None = None
     try:
@@ -248,12 +289,16 @@ def import_peak_set(
 def find_peak_set_by_sha256(
     project_dir: str | Path,
     sha256: str,
+    *,
+    coordinates: str | None = None,
 ) -> PeakSet | None:
     digest = str(sha256 or "").strip().lower()
     if not digest:
         return None
     for record in list_peak_sets(project_dir):
-        if record.sha256.lower() != digest:
+        if record.sha256.lower() != digest or (
+            coordinates is not None and record.metadata.get("peak_coordinates") != coordinates
+        ):
             continue
         try:
             verify_peak_set(project_dir, record)
@@ -285,6 +330,7 @@ def migrate_legacy_peak_file(
     existing = find_peak_set_by_sha256(
         project_dir,
         hashlib.sha256(content).hexdigest(),
+        coordinates=peak_coordinates(source),
     )
     if existing is not None:
         return existing
