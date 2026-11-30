@@ -901,14 +901,14 @@ def test_curve_connections_close_and_readonly_immutable_is_opt_in(tmp_path, monk
     name = "curves#%.sqlite" if os.name == "nt" else r"curves#?%\a.sqlite"
     path = tmp_path / name
     with curve_database_module._connect(path) as writer:
-        writer.execute("CREATE TABLE sample(value INTEGER)")
+        writer.execute("CREATE TABLE sample(value INTEGER PRIMARY KEY)")
         writer.execute("INSERT INTO sample VALUES (1)")
     with pytest.raises(sqlite3.ProgrammingError, match="closed"):
         writer.execute("SELECT 1")
-    with pytest.raises(ValueError, match="abort"):
+    with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"):
         with curve_database_module._connect(path) as failed:
             failed.execute("INSERT INTO sample VALUES (2)")
-            raise ValueError("abort")
+            failed.execute("INSERT INTO sample VALUES (1)")
     with pytest.raises(sqlite3.ProgrammingError, match="closed"):
         failed.execute("SELECT 1")
 

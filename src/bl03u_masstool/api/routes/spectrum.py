@@ -9,6 +9,14 @@ from fastapi import APIRouter, HTTPException, Request
 
 from bl03u_masstool.core.calibration import Calibration
 
+_ALLOWED_SUFFIXES = {
+    ".txt": ".txt",
+    ".asc": ".asc",
+    ".csv": ".csv",
+    ".dat": ".dat",
+    ".tsv": ".tsv",
+}
+
 
 def create_router(deps) -> APIRouter:
     router = APIRouter()
@@ -16,7 +24,7 @@ def create_router(deps) -> APIRouter:
     async def read_uploaded_spectrum(request: Request, filename: str):
         content = await request.body()
         deps._check_upload_size(content)
-        suffix = Path(filename).suffix or ".txt"
+        suffix = _ALLOWED_SUFFIXES.get(Path(filename).suffix.lower(), ".txt")
         try:
             with tempfile.NamedTemporaryFile(suffix=suffix, delete_on_close=False) as handle:
                 handle.write(content)

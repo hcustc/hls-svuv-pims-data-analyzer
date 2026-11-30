@@ -124,6 +124,8 @@ def test_peak_generation_uses_current_project_at_completion(qapp, tmp_path, monk
             assert not prepare_project_peak_set(owner, initial, retry=retry, set_busy=Mock(), show_error=errors.append)
             worker = owner._project_peak_worker
 
+        other_config = None
+        other_bytes = None
         if change == "edit":
             current = manager.snapshot()
             current.description = "edited while generating"
@@ -159,6 +161,7 @@ def test_peak_generation_uses_current_project_at_completion(qapp, tmp_path, monk
             retry.assert_not_called()
             assert config.read_bytes() == original_bytes
             if change == "switch":
+                assert other_config is not None and other_bytes is not None
                 assert other_config.read_bytes() == other_bytes
     finally:
         manager.clear_project_path()

@@ -142,7 +142,11 @@ def test_invalid_peak_detection_parameters_return_bad_request(monkeypatch):
     assert response.json()["detail"] == "invalid peak detection parameters"
 
 
-def test_spectrum_upload_temp_file_is_removed(monkeypatch):
+@pytest.mark.parametrize(
+    "filename, suffix",
+    [("spectrum.ASC", ".asc"), ("spectrum.unknown", ".txt"), ("spectrum", ".txt")],
+)
+def test_spectrum_upload_temp_file_is_removed(monkeypatch, filename, suffix):
     paths: list[Path] = []
 
     def fake_read_bl03u_txt(path):
@@ -158,10 +162,11 @@ def test_spectrum_upload_temp_file_is_removed(monkeypatch):
 
     monkeypatch.setattr(server, "read_bl03u_txt", fake_read_bl03u_txt)
 
-    response = _client().post("/spectrum/read", params={"filename": "spectrum.txt"}, content=b"1\n2\n")
+    response = _client().post("/spectrum/read", params={"filename": filename}, content=b"1\n2\n")
 
     assert response.status_code == 200
     assert paths
+    assert paths[0].suffix == suffix
     assert not paths[0].exists()
 
 

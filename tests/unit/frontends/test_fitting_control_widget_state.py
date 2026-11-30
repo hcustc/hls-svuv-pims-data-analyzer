@@ -270,7 +270,10 @@ def test_formula_only_candidate_has_hover_fallback(widget, qapp):
 
     identity = widget.species_table.cellWidget(0, 1)
     identity.hover_entered.emit(identity.mapToGlobal(QtCore.QPoint(20, 20)))
-    QtTest.QTest.qWait(275)
+    deadline = QtCore.QElapsedTimer()
+    deadline.start()
+    while not widget.species_hover_card.formula_label.text() and deadline.elapsed() < 1_500:
+        QtTest.QTest.qWait(25)
     assert widget.species_hover_card.formula_label.text() == "分子式：H2O"
     assert widget.species_hover_card.structure_label.text() == "H2O\n暂无二维结构"
     assert "未提供 SMILES" in widget.species_hover_card.hint_label.text()

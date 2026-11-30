@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -36,13 +36,13 @@ KJ_PER_MOL_PER_EV = 96.48533212331002
 _ipv4_lock = threading.Lock()
 _ipv4_users = 0
 _ipv4_requested = ContextVar("nist_ipv4_requested", default=False)
-_original_gai_family = None
+_ipv4_cleanup = ExitStack()
 
 
 @contextmanager
 def _request_address_family(force_ipv4: bool):
     """Share urllib3's resolver hook while limiting IPv4 to the requesting context."""
-    global _ipv4_users, _original_gai_family
+    global _ipv4_users
     if not force_ipv4 or urllib3_connection is None:
         yield
         return
@@ -50,7 +50,7 @@ def _request_address_family(force_ipv4: bool):
     with _ipv4_lock:
         if _ipv4_users == 0:
             original = urllib3_connection.allowed_gai_family
-            _original_gai_family = original
+            _ipv4_cleanup.callback(setattr, urllib3_connection, "allowed_gai_family", original)
 
             def allowed_family():
                 return socket.AF_INET if _ipv4_requested.get() else original()
@@ -65,8 +65,7 @@ def _request_address_family(force_ipv4: bool):
         with _ipv4_lock:
             _ipv4_users -= 1
             if _ipv4_users == 0:
-                urllib3_connection.allowed_gai_family = _original_gai_family
-                _original_gai_family = None
+                _ipv4_cleanup.close()
 
 
 @dataclass(frozen=True)
