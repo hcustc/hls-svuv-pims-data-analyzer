@@ -3734,7 +3734,9 @@ def test_project_calibration_apply_refreshes_loaded_custom_spectrum(qapp, tmp_pa
 def _finish_peak_search(qapp, window):
     """Join the worker, then deliver its queued result and finished signals."""
     worker = window._peak_search_worker
-    assert worker is not None and worker.wait(5000)
+    assert worker is not None
+    finished = worker.wait(5000)
+    assert finished
     qapp.processEvents()
     assert window._peak_search_worker is None
 
@@ -3968,7 +3970,8 @@ def test_queued_peak_result_is_discarded(qapp, plotted_scan_folder, monkeypatch,
     monkeypatch.setattr(window, "display_peaks", record)
     window.auto_find_peaks()
     # The old worker has emitted a valid result, but Qt has not delivered it.
-    assert window._peak_search_worker.wait(5000)
+    finished = window._peak_search_worker.wait(5000)
+    assert finished
     if replacement == "new_file":
         window.lineEdit.setText(str(tmp_path / "scan0.txt"))
         window.plot_graph()
@@ -4000,7 +4003,8 @@ def test_cancelling_active_joint_search(qapp, plotted_scan_folder, monkeypatch, 
     def hold(*args, **kwargs):
         calls.append(name)
         entered.set()
-        assert release.wait(5)
+        released = release.wait(5)
+        assert released
         return original(*args, **kwargs)
 
     monkeypatch.setattr(module, name, hold)
@@ -4010,19 +4014,22 @@ def test_cancelling_active_joint_search(qapp, plotted_scan_folder, monkeypatch, 
     window.auto_find_peaks()
     worker = window._peak_search_worker
     try:
-        assert entered.wait(5)
+        started = entered.wait(5)
+        assert started
         qapp.processEvents()
         assert not window._cancel_peak_search_button.isHidden()
         assert ("正在读取累计谱" if stage == "file_read" else "正在联合寻峰") in window.statusbar.currentMessage()
         if stage == "window_close":
-            assert not window.close()
+            closed = window.close()
+            assert not closed
             assert window._close_waiting_for_workers
         else:
             window._cancel_peak_search_button.click()
         assert worker.isInterruptionRequested()
     finally:
         release.set()
-        assert worker.wait(5000)
+        finished = worker.wait(5000)
+        assert finished
     qapp.processEvents()
     if worker in window.findChildren(WorkerThread):
         QtCore.QCoreApplication.sendPostedEvents(worker, QtCore.QEvent.Type.DeferredDelete)
@@ -4034,7 +4041,8 @@ def test_cancelling_active_joint_search(qapp, plotted_scan_folder, monkeypatch, 
     assert not window._peak_table_dirty
     if stage == "window_close":
         if window.isVisible():
-            assert visibility.wait(5000)
+            changed = visibility.wait(5000)
+            assert changed
         assert not window.isVisible()
         assert not window._close_waiting_for_workers
 
