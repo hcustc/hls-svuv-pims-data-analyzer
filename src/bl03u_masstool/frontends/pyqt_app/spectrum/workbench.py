@@ -4,6 +4,7 @@ import logging
 import os
 from dataclasses import asdict, replace
 from pathlib import Path
+from types import MappingProxyType
 
 import numpy as np
 import pandas as pd
@@ -30,10 +31,9 @@ from pyqtgraph import GraphicsLayoutWidget, LinearRegionItem, mkPen
 from scipy.optimize import curve_fit
 
 from bl03u_masstool.core.calibration import Calibration
-from bl03u_masstool.core.joint_peak_detection import detect_peaks_joint
+from bl03u_masstool.core.config import PeakDetectionConfig
 from bl03u_masstool.core.output_paths import ensure_output_dir
 from bl03u_masstool.core.peak_detection import add_manual_peak as core_add_manual_peak
-from bl03u_masstool.core.peak_detection import detect_peaks_by_algorithm
 from bl03u_masstool.core.peak_range_assessment import (
     PeakRangeAssessment,
     PeakRangeFitStatus,
@@ -52,16 +52,15 @@ from bl03u_masstool.core.project_settings import load_factory_project_settings
 from bl03u_masstool.core.runtime_paths import resource_path
 from bl03u_masstool.core.spectrum_io import (
     Spectrum,
-    aligned_spectrum_matrix,
     common_tof_axis,
     list_spectrum_files,
     read_bl03u_txt,
-    read_folder_spectra,
     sum_spectra,
 )
 from bl03u_masstool.frontends.pyqt_app.common.widgets import AnalysisEmptyState
 from bl03u_masstool.frontends.pyqt_app.spectrum.axis import SpectrumBottomAxis
 from bl03u_masstool.frontends.pyqt_app.spectrum.peak_dialog import PeakDialog
+from bl03u_masstool.frontends.pyqt_app.spectrum.peak_search import PeakSearchRequest
 from bl03u_masstool.frontends.pyqt_app.spectrum.workspace_pages import WorkspacePagesMixin
 from bl03u_masstool.frontends.pyqt_app.theme import get_plot_theme
 from bl03u_masstool.frontends.pyqt_app.ui_massspec import Ui_MainWindow
@@ -109,7 +108,15 @@ class MainWindow(WorkspacePagesMixin, Ui_MainWindow, QMainWindow):
     def __init__(self):
         super().__init__()
         self.setupUi(self)
+        self._peak_search_generation = 0
+        self._peak_search_worker: WorkerThread | None = None
+        self._cancel_peak_search_button = QPushButton("取消寻峰", self.statusbar)
+        self.statusbar.addPermanentWidget(self._cancel_peak_search_button)
+        self._cancel_peak_search_button.hide()
+        self._cancel_peak_search_button.clicked.connect(self.cancel_auto_find_peaks)
         self._spectrum_data_ready = False
+        self._plotted_source: tuple[str, str] | None = None
+        self._plotted_trim_start = 0
         self._spectrum_side_width = SPECTRUM_SIDE_PREFERRED_WIDTH
         self._install_spectrum_empty_state()
         self.x_axis_mode = "mz"
@@ -363,6 +370,8 @@ class MainWindow(WorkspacePagesMixin, Ui_MainWindow, QMainWindow):
 
     def closeEvent(self, event) -> None:
         """Persist window geometry and splitter state before closing."""
+        # A finished thread may already have queued a result for this window.
+        self.cancel_auto_find_peaks()
         running_threads = self._running_background_threads()
         if running_threads:
             event.ignore()
@@ -406,6 +415,7 @@ class MainWindow(WorkspacePagesMixin, Ui_MainWindow, QMainWindow):
 
     def _finish_workers_before_application_exit(self) -> None:
         """Last-resort cleanup for OS/session exits that bypass closeEvent."""
+        self.cancel_auto_find_peaks()
         self._request_background_shutdown()
         deadline = QtCore.QDeadlineTimer(30_000)
         for thread in self._running_background_threads():
@@ -1242,7 +1252,7 @@ class MainWindow(WorkspacePagesMixin, Ui_MainWindow, QMainWindow):
         title = self.current_plot_title
         try:
             self.clear_plot_area()
-            self.setup_plots(x_values, y_values, title=title, source=getattr(self, "_plotted_source", None))
+            self._draw_spectrum(x_values, y_values, title=title, source=self._plotted_source)
             if region_tof is not None and self.selection_region is not None:
                 self.selection_region.setRegion(self._tof_range_to_axis_range(*region_tof))
             if view_tof is not None and self.p2 is not None:
@@ -1539,6 +1549,8 @@ class MainWindow(WorkspacePagesMixin, Ui_MainWindow, QMainWindow):
         """Re-project the loaded spectrum after calibration coefficients change."""
         new_calibration = self.current_calibration()
         old_calibration = previous_calibration or self.current_plot_calibration
+        if not self._calibration_close(old_calibration, new_calibration):
+            self.cancel_auto_find_peaks()
         self.current_plot_calibration = new_calibration
         self.refresh_plot_axis_mode()
 
@@ -1729,6 +1741,7 @@ class MainWindow(WorkspacePagesMixin, Ui_MainWindow, QMainWindow):
 
     def clear_widgets(self):
         """清除旧的小部件"""
+        self.cancel_auto_find_peaks()
         self.clear_plot_area()
         self.current_plot_x = np.array([], dtype=float)
         self.current_plot_axis_x = np.array([], dtype=float)
@@ -1765,7 +1778,12 @@ class MainWindow(WorkspacePagesMixin, Ui_MainWindow, QMainWindow):
         self._set_spectrum_content_ready(False)
 
     def setup_plots(self, x_data, y_data, title="质谱图", *, source=None):
-        """设置并绘制图表"""
+        """Display a new trace and retire any search for the previous one."""
+        self.cancel_auto_find_peaks()
+        self._draw_spectrum(x_data, y_data, title=title, source=source)
+
+    def _draw_spectrum(self, x_data, y_data, *, title, source):
+        """Build the plot widgets, including view-only redraws of the same trace."""
         pg.setConfigOptions(antialias=False)
 
         x_values = np.asarray(x_data, dtype=float)
@@ -2002,7 +2020,7 @@ class MainWindow(WorkspacePagesMixin, Ui_MainWindow, QMainWindow):
 
         try:
             self.clear_plot_area()
-            self.setup_plots(x_values, y_values, title=title, source=getattr(self, "_plotted_source", None))
+            self._draw_spectrum(x_values, y_values, title=title, source=self._plotted_source)
             if region is not None and self.selection_region is not None:
                 self.selection_region.setRegion(self._clamp_region_values(*region))
             self._restore_plot_view_range(view_range)
@@ -2111,6 +2129,8 @@ class MainWindow(WorkspacePagesMixin, Ui_MainWindow, QMainWindow):
         candidate_origin: str | None = None,
         preserve_assessment: bool = False,
     ) -> None:
+        if candidate_origin != "workbench_auto":
+            self.cancel_auto_find_peaks()
         if not preserve_assessment:
             self._clear_peak_range_assessment_state()
         self._peak_table_dirty = True
@@ -3736,6 +3756,7 @@ class MainWindow(WorkspacePagesMixin, Ui_MainWindow, QMainWindow):
         self._peak_table_coordinates = "file_tof"
 
     def _load_peak_records_into_table(self, records: list[dict]) -> None:
+        self.cancel_auto_find_peaks()
         self._clear_peak_range_assessment_state()
         self._peak_table_coordinates = "file_tof"
         self._updating_peak_table = True
@@ -3823,7 +3844,10 @@ class MainWindow(WorkspacePagesMixin, Ui_MainWindow, QMainWindow):
             QMessageBox.warning(self, 'Error', f'添加峰值失败: {str(e)}')
 
     def auto_find_peaks(self):
-        """自动寻峰功能"""
+        """Start detection for the currently plotted trace."""
+        if self._close_waiting_for_workers:
+            return
+        self.cancel_auto_find_peaks()
         try:
             if self._peak_table_dirty and self._peak_table_dirty_requires_confirm and self._valid_peak_rows():
                 reply = QMessageBox.question(
@@ -3836,29 +3860,78 @@ class MainWindow(WorkspacePagesMixin, Ui_MainWindow, QMainWindow):
                 )
                 if reply != QMessageBox.StandardButton.Yes:
                     return
-            # 获取当前图表数据
             if self.spectrum_plot is None or self.spectrum_plot.yData is None:
                 QMessageBox.warning(self, "提示", "请先加载谱图数据。")
                 return
-            y_data = self.spectrum_plot.yData
-            peak_config = self.current_peak_detection_config()
-            peaks = self.detect_peaks_for_config(y_data, peak_config)
+            self._peak_search_generation += 1
+            request = self._peak_search_snapshot(self.spectrum_plot.yData, self.current_peak_detection_config())
+            worker = WorkerThread(
+                lambda: (request, request.detect(worker.report_progress, worker.check_cancelled)),
+                self,
+            )
+            worker.progress.connect(self._on_peak_search_progress)
+            worker.failed.connect(self._on_peak_search_failed)
+            worker.finished_with_result.connect(self._on_peak_search_result)
+            worker.finished.connect(self._on_peak_search_finished)
+            worker.finished.connect(worker.deleteLater)
+            self._peak_search_worker = worker
+            self._cancel_peak_search_button.show()
+            self.statusbar.showMessage("正在自动寻峰…")
+            worker.start()
+        except Exception as exc:
+            QMessageBox.warning(self, "Error", f"自动寻峰失败: {exc}")
 
-            # 在表格中显示检测到的峰值
+    def cancel_auto_find_peaks(self) -> None:
+        """Invalidate queued signals immediately. The window owns the worker until it finishes."""
+        worker = self._peak_search_worker
+        if worker is not None:
+            self._peak_search_generation += 1
+            self._peak_search_worker = None
+            worker.cancel()
+            self._cancel_peak_search_button.hide()
+            self.statusbar.showMessage("自动寻峰已取消", 3000)
+
+    @QtCore.pyqtSlot(int, str)
+    def _on_peak_search_progress(self, percent: int, message: str) -> None:
+        if self._peak_search_worker is not None and self.sender() is self._peak_search_worker:
+            self.statusbar.showMessage(f"{message}（{percent}%）")
+
+    @QtCore.pyqtSlot(str)
+    def _on_peak_search_failed(self, message: str) -> None:
+        if self._peak_search_worker is not None and self.sender() is self._peak_search_worker:
+            self.statusbar.showMessage("自动寻峰失败", 4000)
+            QMessageBox.warning(self, "Error", f"自动寻峰失败: {message}")
+
+    @QtCore.pyqtSlot()
+    def _on_peak_search_finished(self) -> None:
+        if self.sender() is self._peak_search_worker:
+            self._peak_search_worker = None
+            self._cancel_peak_search_button.hide()
+
+    @QtCore.pyqtSlot(object)
+    def _on_peak_search_result(self, result) -> None:
+        request, peaks = result
+        if self.sender() is not self._peak_search_worker or request.generation != self._peak_search_generation:
+            return
+        if (
+            self.spectrum_plot is None
+            or request.source != self._plotted_source
+            or request.time_offset != self.current_time_offset
+            or request.calibration != self.current_plot_calibration
+        ):
+            self.cancel_auto_find_peaks()
+            return
+        try:
             self.display_peaks(peaks)
-
-            # 表格是峰标注的单一数据源，避免重复叠加旧标注。
             self.update_plot()
             self._mark_peak_table_dirty(
                 "自动寻峰结果尚未保存到项目",
                 require_confirm=False,
                 candidate_origin="workbench_auto",
             )
-            mode = self._peak_detection_preset_label()
-            self.statusbar.showMessage(f"{mode} 自动寻峰完成：{len(peaks)} 个峰", 4000)
-
-        except Exception as e:
-            QMessageBox.warning(self, 'Error', f'自动寻峰失败: {str(e)}')
+            self.statusbar.showMessage(f"{request.preset_label} 自动寻峰完成：{len(peaks)} 个峰", 4000)
+        except Exception as exc:
+            QMessageBox.warning(self, "Error", f"自动寻峰失败: {exc}")
 
     def current_peak_detection_config(self):
         try:
@@ -3902,30 +3975,27 @@ class MainWindow(WorkspacePagesMixin, Ui_MainWindow, QMainWindow):
         factor = {"less_noise": 1.25, "high_recall": 0.8, "high_confidence": 1.5}.get(mode, 1.0)
         return replace(peak_config, tof_min_snr=peak_config.tof_min_snr * factor)
 
-    def detect_peaks_for_config(self, y_data, peak_config):
-        peak_config = self._apply_peak_detection_preset(peak_config)
-        # Source tabs may change while the same trace is displayed.
-        source = getattr(self, "_plotted_source", None)
-        if source is not None and source[0] == "sum":
-            spectra = read_folder_spectra(
-                source[1], suffixes=(".txt",), trim_start=getattr(self, "_plotted_trim_start", 0)
-            )
-            offset, matrix = aligned_spectrum_matrix(spectra)
-            if offset != self.current_time_offset or not np.array_equal(matrix.sum(axis=0), y_data):
-                raise ValueError("累计谱源数据已更改，请重新加载谱图后寻峰。")
-            if len(spectra) > 1:
-                return detect_peaks_joint(
-                    matrix, time_offset=offset, calibration=self.current_calibration(), peak_config=peak_config
-                ).peaks
-        peak_kwargs = peak_config.to_peak_kwargs()
-        return detect_peaks_by_algorithm(
-            y_data,
-            calibration=self.current_calibration(),
-            start_idx=0,
-            end_idx=len(y_data),
+    def _peak_search_snapshot(self, y_data, peak_config: PeakDetectionConfig) -> PeakSearchRequest:
+        # The selected source tab can change while the original trace is still on screen.
+        x = self.current_plot_x.copy()
+        y = np.array(y_data, copy=True)
+        x.setflags(write=False)
+        y.setflags(write=False)
+        return PeakSearchRequest(
+            generation=self._peak_search_generation,
+            source=self._plotted_source,
+            trim_start=self._plotted_trim_start,
+            x=x,
+            y=y,
             time_offset=self.current_time_offset,
-            **peak_kwargs,
+            calibration=self.current_calibration(),
+            peak_kwargs=MappingProxyType(self._apply_peak_detection_preset(peak_config).to_peak_kwargs()),
+            preset_label=self._peak_detection_preset_label(),
         )
+
+    def detect_peaks_for_config(self, y_data, peak_config):
+        """Synchronously detect peaks for callers that need the result directly."""
+        return self._peak_search_snapshot(y_data, peak_config).detect()
 
     def display_peaks(self, peaks):
         """在表格中显示检测到的峰值"""
