@@ -21,12 +21,15 @@ function writeStorage(key, value) {
 const state = {
   projectSettings: loadWebProjectSettings(),
   jobId: null,
+  pollTimer: null,
+  pollRetries: 0,
   summary: null,
   result: null,
   currentMz: null,
   currentCurve: null,
   currentFit: null,
   tableMode: "species",
+  requestedTableMode: "species",
   allRows: [],
   picsRows: [],
   currentPics: null,
@@ -52,23 +55,23 @@ const state = {
 const API_BASE_STORAGE_KEY = "bl03u_api_base_url";
 
 function resolveApiBase() {
-  const defaultBase = window.location.origin && window.location.origin !== "null"
-    ? window.location.origin
-    : "http://127.0.0.1:8000";
-  let queryBase = "";
-  try {
-    const params = new URLSearchParams(window.location.search);
-    queryBase = params.get("api") || params.get("api_base") || "";
-  } catch {
-    queryBase = "";
+  const params = new URLSearchParams(window.location.search);
+  const queryBase = params.get("api") || params.get("api_base");
+  for (const candidate of [queryBase, window.BL03U_API_BASE_URL, readStorage(API_BASE_STORAGE_KEY), window.location.origin]) {
+    if (typeof candidate !== "string" || !candidate) continue;
+    let url;
+    try {
+      url = new URL(candidate);
+    } catch {
+      continue;
+    }
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) continue;
+    if (url.origin !== window.location.origin && !["127.0.0.1", "localhost"].includes(url.hostname)) continue;
+    const base = url.origin + url.pathname.replace(/\/+$/, "");
+    if (candidate === queryBase) writeStorage(API_BASE_STORAGE_KEY, base);
+    return base;
   }
-  let storedBase = readStorage(API_BASE_STORAGE_KEY);
-  const globalBase = typeof window.BL03U_API_BASE_URL === "string" ? window.BL03U_API_BASE_URL : "";
-  const base = queryBase || globalBase || storedBase || defaultBase;
-  if (queryBase) {
-    writeStorage(API_BASE_STORAGE_KEY, queryBase);
-  }
-  return base.replace(/\/+$/, "");
+  return "http://127.0.0.1:8000";
 }
 
 const API_BASE = resolveApiBase();
@@ -740,7 +743,7 @@ function payloadFromForm() {
     manual_peak_path: peakSource === "manual" ? settings.data_sources.manual_peak_file.trim() || null : null,
     target_mz: $("target-mz").value.trim() || null,
     recursive: Boolean(settings.function_params.pie.recursive),
-    energy_decimals: Number(settings.function_params.pie.energy_decimals || 1),
+    energy_decimals: Number(settings.function_params.pie.energy_decimals ?? 1),
     gaussian: Boolean(settings.function_params.pie.prefer_gaussian),
     photon_mode: fieldValue("pie-photon-correction", true) ? "none" : "off",
     light_source: settings.normalization.light_source,
@@ -806,13 +809,18 @@ function estimateProgress(data) {
 }
 
 function resetPieState(caption = "任务提交中") {
+  clearTimeout(state.pollTimer);
+  state.pollTimer = null;
+  state.pollRetries = 0;
   state.jobId = null;
   state.summary = null;
   state.result = null;
+  state.currentMz = null;
   state.currentCurve = null;
   state.currentFit = null;
   state.allRows = [];
   state.candidateRows = [];
+  state.candidateLoading = false;
   state.selectedCandidateIds = new Set();
   state.candidateCoefficients = {};
   state.candidateCurves = {};
@@ -852,7 +860,7 @@ async function startJob(event) {
     state.jobId = data.job_id;
     log(`任务已提交: ${state.jobId}`);
     setProgress(14, "等待服务器开始计算", "running");
-    pollProgress();
+    pollProgress(data.job_id);
   } catch (error) {
     handleMissingPicsLibrary(error);
     setBusy(false);
@@ -901,10 +909,12 @@ async function uploadPieCurve(event) {
   }
 }
 
-async function pollProgress() {
-  if (!state.jobId) return;
+async function pollProgress(jobId) {
+  if (!jobId || jobId !== state.jobId) return;
+  state.pollTimer = null;
   try {
-    const data = await fetchJson(`/api/pie/progress/${encodeURIComponent(state.jobId)}`);
+    const data = await fetchJson(`/api/pie/progress/${encodeURIComponent(jobId)}`);
+    if (jobId !== state.jobId) return;
     setStatus(data.status, data.message);
     setProgress(
       estimateProgress(data),
@@ -915,7 +925,8 @@ async function pollProgress() {
     log(data.message);
     if (data.status === "done") {
       state.summary = data.summary;
-      await loadResult();
+      await loadResult(jobId);
+      if (jobId !== state.jobId) return;
       setProgress(100, "结果已载入", "done", `${data.elapsed}s`);
       log("结果已载入");
       setBusy(false);
@@ -928,14 +939,15 @@ async function pollProgress() {
       log(data.error || "任务失败");
       return;
     }
-    state._pollRetries = 0;
-    setTimeout(pollProgress, 900);
+    state.pollRetries = 0;
+    state.pollTimer = setTimeout(() => pollProgress(jobId), 900);
   } catch (error) {
+    if (jobId !== state.jobId) return;
     handleMissingPicsLibrary(error);
-    state._pollRetries = (state._pollRetries || 0) + 1;
-    if (state._pollRetries <= 5) {
-      log(`读取进度失败，${state._pollRetries}/5 次重试...`);
-      setTimeout(pollProgress, 2000);
+    state.pollRetries += 1;
+    if (state.pollRetries <= 5) {
+      log(`读取进度失败，${state.pollRetries}/5 次重试...`);
+      state.pollTimer = setTimeout(() => pollProgress(jobId), 2000);
     } else {
       setBusy(false);
       setStatus("error", error.message);
@@ -945,8 +957,9 @@ async function pollProgress() {
   }
 }
 
-async function loadResult() {
-  const result = await fetchJson(`/api/pie/result/${encodeURIComponent(state.jobId)}`);
+async function loadResult(jobId = state.jobId) {
+  const result = await fetchJson(`/api/pie/result/${encodeURIComponent(jobId)}`);
+  if (jobId !== state.jobId) return;
   state.result = result;
   renderSummary(result.summary || {});
   $("source-caption").textContent = `${result.source_folder || ""} | 卡峰来源: ${result.peak_source || ""}`;
@@ -979,8 +992,10 @@ function renderSummary(summary) {
 }
 
 async function loadCurve(mz) {
-  if (!state.jobId || !mz) return;
-  const data = await fetchJson(`/api/pie/curve/${encodeURIComponent(state.jobId)}/${encodeURIComponent(mz)}`);
+  const jobId = state.jobId;
+  if (!jobId || !mz) return;
+  const data = await fetchJson(`/api/pie/curve/${encodeURIComponent(jobId)}/${encodeURIComponent(mz)}`);
+  if (jobId !== state.jobId) return;
   state.currentMz = Number(mz);
   state.currentCurve = data.curve;
   state.currentFit = data.fit || null;
@@ -1047,14 +1062,16 @@ function storeCoefficientsFromFit(fit) {
 }
 
 async function loadCandidateCurves() {
+  const { jobId, currentMz } = state;
   if (!state.jobId || !state.currentMz || !state.candidateRows.length) {
     state.candidateCurves = {};
     return;
   }
   const ids = state.candidateRows.map((row) => Number(row.id)).filter(Number.isFinite);
   const data = await fetchJson(
-    `/api/pie/candidate_curves/${encodeURIComponent(state.jobId)}/${encodeURIComponent(state.currentMz)}?species_ids=${ids.join(",")}`,
+    `/api/pie/candidate_curves/${encodeURIComponent(jobId)}/${encodeURIComponent(currentMz)}?species_ids=${ids.join(",")}`,
   );
+  if (jobId !== state.jobId || currentMz !== state.currentMz) return;
   state.candidateCurves = {};
   (data.rows || []).forEach((row) => {
     state.candidateCurves[Number(row.id)] = row;
@@ -1208,7 +1225,8 @@ function renderFitSummary(fit) {
 }
 
 async function loadCandidates() {
-  if (!state.jobId || !state.currentMz) {
+  const { jobId, currentMz } = state;
+  if (!jobId || !currentMz) {
     renderCandidatePanel();
     return;
   }
@@ -1217,15 +1235,19 @@ async function loadCandidates() {
   renderCandidatePanel();
   try {
     const data = await fetchJson(
-      `/api/pie/candidates/${encodeURIComponent(state.jobId)}/${encodeURIComponent(state.currentMz)}`,
+      `/api/pie/candidates/${encodeURIComponent(jobId)}/${encodeURIComponent(currentMz)}`,
     );
+    if (jobId !== state.jobId || currentMz !== state.currentMz) return;
     state.candidateRows = data.rows || [];
     state.selectedCandidateIds = new Set(state.candidateRows.map((row) => Number(row.id)));
     await loadCandidateCurves();
+    if (jobId !== state.jobId || currentMz !== state.currentMz) return;
     scheduleManualPreview();
   } finally {
-    state.candidateLoading = false;
-    renderCandidatePanel();
+    if (jobId === state.jobId && currentMz === state.currentMz) {
+      state.candidateLoading = false;
+      renderCandidatePanel();
+    }
   }
 }
 
@@ -1450,6 +1472,20 @@ function renderTable() {
 }
 
 async function setTableMode(mode) {
+  state.requestedTableMode = mode;
+  if (mode === "all" && state.jobId && !state.allRows.length) {
+    const jobId = state.jobId;
+    try {
+      const data = await fetchJson(`/api/pie/export/${encodeURIComponent(jobId)}`);
+      if (jobId !== state.jobId || state.requestedTableMode !== mode) return;
+      state.allRows = data.rows || [];
+    } catch (error) {
+      if (jobId !== state.jobId || state.requestedTableMode !== mode) return;
+      setStatus("error", error.message);
+      log(error.message);
+      return;
+    }
+  }
   state.tableMode = mode;
   document.querySelectorAll(".tab-button").forEach((button) => {
     const active = button.dataset.table === mode;
@@ -1457,10 +1493,6 @@ async function setTableMode(mode) {
     button.setAttribute("aria-pressed", String(active));
     button.tabIndex = active ? 0 : -1;
   });
-  if (mode === "all" && state.jobId && !state.allRows.length) {
-    const data = await fetchJson(`/api/pie/export/${encodeURIComponent(state.jobId)}`);
-    state.allRows = data.rows || [];
-  }
   renderTable();
 }
 
@@ -1906,7 +1938,16 @@ $("edit-pics-settings").addEventListener("click", () => editProjectSettings("pro
 $("query-form").addEventListener("submit", startJob);
 $("curve-upload-form").addEventListener("submit", uploadPieCurve);
 $("peak-source").addEventListener("change", updateProjectSettingSummaries);
-$("mz-select").addEventListener("change", (event) => loadCurve(event.target.value));
+$("mz-select").addEventListener("change", async (event) => {
+  const jobId = state.jobId;
+  try {
+    await loadCurve(event.target.value);
+  } catch (error) {
+    if (jobId !== state.jobId) return;
+    setStatus("error", error.message);
+    log(error.message);
+  }
+});
 $("fit-button").addEventListener("click", fitCurrentCurve);
 $("manual-fit-button").addEventListener("click", fitCurrentCurve);
 document.querySelectorAll(".segment-button").forEach((button) => {

@@ -24,21 +24,24 @@ uvicorn bl03u_masstool.api.app:app --reload
 
 Open `http://127.0.0.1:8000/` after the server starts.
 
-If you deploy the static frontend to GitHub Pages or another static host, the
-page still needs a running API backend. Pass the backend URL with `?api=` in the
-page URL, for example:
+For a hosted frontend, expose the API on the same origin. This example uses
+`?api=` to select a backend served under `/backend`.
 
 ```text
-https://<owner>.github.io/<repo>/?api=https://api.example.com
+https://spectra.example/ui/?api=https://spectra.example/backend
 ```
 
-The backend must allow cross-origin requests from the static site.
+For local development, the frontend also accepts API URLs on `localhost` or
+`127.0.0.1`. The API allows cross-origin reads from HTTP and HTTPS pages on
+those hosts, including pages served on a different port.
 
 For public deployment, set `BL03U_ADMIN_TOKEN` before enabling server-library
 uploads. Optional limits:
 
 - `BL03U_MAX_UPLOAD_MB`: maximum upload size, default `20`.
 - `BL03U_PICS_LIBRARY_TTL_HOURS`: temporary PICS library lifetime, default `24`.
+- `BL03U_MAX_PICS_LIBRARIES` limits retained session libraries to the newest
+  `50` by default, including when TTL eviction is disabled.
 - `BL03U_ALLOWED_DATA_ROOTS`: additional server-side directories that API
   folder/database path parameters may read, separated by the platform path
   separator. The project root is always allowed. Set this when the Web UI should

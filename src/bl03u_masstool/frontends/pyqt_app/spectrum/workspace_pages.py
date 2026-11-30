@@ -44,6 +44,7 @@ from bl03u_masstool.core.project_settings import (
 from bl03u_masstool.frontends.pyqt_app.isotope.dialog import IsotopeAbundanceDialog
 from bl03u_masstool.frontends.pyqt_app.isotope_correction.dialog import IsotopeCorrectionDialog
 from bl03u_masstool.frontends.pyqt_app.progress_dialog import ProgressDialog
+from bl03u_masstool.frontends.pyqt_app.project_peak_workflow import activate_generated_peak_set
 from bl03u_masstool.frontends.pyqt_app.worker import ImportWorker
 from bl03u_masstool.frontends.pyqt_app.worker_manager import WorkerManager
 from bl03u_masstool.frontends.pyqt_app.workers import WorkerThread
@@ -1804,9 +1805,10 @@ class WorkspacePagesMixin:
             QtWidgets.QMessageBox.warning(self, "尚未保存项目", "请先保存项目。")
             return
         ps = self.project_settings_manager.snapshot()
+        project_dir = project_root(ps).resolve()
         source_folder = Path(str(ps.sum_spectrum_folder or "")).expanduser()
         if not source_folder.is_absolute():
-            source_folder = project_root(ps) / source_folder
+            source_folder = project_dir / source_folder
         if not source_folder.is_dir():
             QtWidgets.QMessageBox.warning(
                 self,
@@ -1848,11 +1850,7 @@ class WorkspacePagesMixin:
 
         def on_success(record) -> None:
             try:
-                approved_path = verify_peak_set(project_root(ps), record)
-                ps.active_peak_set_id = record.peak_set_id
-                ps.manual_peak_file = str(approved_path)
-                ps.temp_peak_source = "manual"
-                saved = self.project_settings_manager.replace_and_save(ps)
+                saved = activate_generated_peak_set(self.project_settings_manager, project_dir, record)
                 self._invalidate_untraceable_project_curves(saved)
                 self._read_project_settings_to_ui(saved)
                 self._apply_settings_to_tools(saved)

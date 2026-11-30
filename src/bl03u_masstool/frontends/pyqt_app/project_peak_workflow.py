@@ -11,15 +11,36 @@ from bl03u_masstool.core.curve_database import (
     project_curve_database_path,
 )
 from bl03u_masstool.core.peak_sets import (
+    PeakSet,
     resolve_active_peak_file,
     verify_peak_set,
 )
+from bl03u_masstool.core.project_lifecycle import project_root
 from bl03u_masstool.core.project_peak_generation import generate_project_peak_set
 from bl03u_masstool.core.project_settings import ProjectSettings, ProjectSettingsManager
 from bl03u_masstool.frontends.pyqt_app.workers import WorkerThread
 
 
 logger = logging.getLogger(__name__)
+
+
+def activate_generated_peak_set(
+    manager: ProjectSettingsManager, project_dir: Path, record: PeakSet
+) -> ProjectSettings:
+    """Apply a completed worker's peak selection to the originating project's latest settings."""
+    if not manager.has_project_path():
+        raise RuntimeError("当前项目配置尚未绑定到项目目录，不能保存卡峰范围。")
+    if manager.get_project_config_path().parent.parent.resolve() != project_dir:
+        raise RuntimeError(
+            "分析页面所属项目与当前项目管理器不一致，"
+            "已停止保存卡峰范围，请重新打开项目后重试。"
+        )
+    approved_path = verify_peak_set(project_dir, record)
+    current = manager.snapshot()
+    current.active_peak_set_id = record.peak_set_id
+    current.manual_peak_file = str(approved_path)
+    current.temp_peak_source = "manual"
+    return manager.replace_and_save(current)
 
 
 def prepare_project_peak_set(
@@ -36,7 +57,7 @@ def prepare_project_peak_set(
     background generation from the project's accumulated spectrum. On success
     the saved project settings are reloaded and ``retry`` is queued.
     """
-    project_dir = Path(settings.output_dir).expanduser().resolve()
+    project_dir = project_root(settings).resolve()
     invalid_reason = ""
     try:
         resolved = resolve_active_peak_file(
@@ -90,20 +111,7 @@ def prepare_project_peak_set(
 
     def on_success(record) -> None:
         try:
-            approved_path = verify_peak_set(project_dir, record)
-            settings.active_peak_set_id = record.peak_set_id
-            settings.manual_peak_file = str(approved_path)
-            settings.temp_peak_source = "manual"
-            manager = ProjectSettingsManager()
-            if not manager.has_project_path():
-                raise RuntimeError("当前项目配置尚未绑定到项目目录，不能保存卡峰范围。")
-            manager_root = manager.get_project_config_path().parent.parent.resolve()
-            if manager_root != project_dir:
-                raise RuntimeError(
-                    "分析页面所属项目与当前项目管理器不一致，"
-                    "已停止保存卡峰范围，请重新打开项目后重试。"
-                )
-            saved = manager.replace_and_save(settings)
+            saved = activate_generated_peak_set(ProjectSettingsManager(), project_dir, record)
             verified = resolve_active_peak_file(
                 project_dir,
                 active_peak_set_id=saved.active_peak_set_id,

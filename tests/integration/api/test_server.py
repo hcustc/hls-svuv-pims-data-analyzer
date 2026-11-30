@@ -12,6 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from bl03u_masstool.api import app as server
+from bl03u_masstool.api import jobs
 from bl03u_masstool.core.config import PeakDetectionConfig
 from bl03u_masstool.core.spectrum_io import Spectrum
 
@@ -54,6 +55,20 @@ def test_web_root_redirects_to_static_index():
     assert "HSL SVUV-PIMS Data Analyzer" in static_response.text
 
 
+@pytest.mark.parametrize(("origin", "allowed"), [
+    ("http://localhost", True), ("https://127.0.0.1:8443", True),
+    ("https://example.org", False), ("http://localhost.example.org", False),
+    ("null", False),
+])
+def test_cors_allows_only_loopback_origins(origin, allowed):
+    client = _client()
+    headers = {"Origin": origin}
+    response = client.get("/openapi.json", headers=headers)
+    assert response.headers.get("access-control-allow-origin") == (origin if allowed else None)
+    response = client.options("/spectrum/read", headers={**headers, "Access-Control-Request-Method": "POST"})
+    assert response.status_code == (200 if allowed else 400)
+
+
 def test_api_rejects_database_path_outside_allowed_roots(tmp_path, monkeypatch):
     monkeypatch.delenv("BL03U_ALLOWED_DATA_ROOTS", raising=False)
     outside_database = tmp_path / "outside.sqlite"
@@ -83,6 +98,48 @@ def test_sum_folder_rejects_outside_allowed_root(tmp_path, monkeypatch):
 
     assert response.status_code == 400
     assert "允许" in response.json()["detail"]
+
+
+def test_sum_folder_reports_missing_and_non_directory_paths(tmp_path, monkeypatch):
+    monkeypatch.setenv("BL03U_ALLOWED_DATA_ROOTS", str(tmp_path))
+    path = tmp_path / "spectra"
+    client = _client()
+    assert client.get("/spectrum/sum", params={"folder": str(path)}).status_code == 404
+    path.touch()
+    assert client.get("/spectrum/sum", params={"folder": str(path)}).status_code == 400
+
+
+def test_upload_size_limit_precedes_spectrum_temp_file_and_pie_parsing(tmp_path, monkeypatch):
+    monkeypatch.setenv("BL03U_ALLOWED_DATA_ROOTS", str(tmp_path))
+    database = _write_test_pics_db(tmp_path / "species.sqlite")
+    monkeypatch.setattr(server, "MAX_UPLOAD_BYTES", 4)
+    monkeypatch.setattr(server.tempfile, "NamedTemporaryFile", lambda **kw: pytest.fail("created temporary file"))
+    monkeypatch.setattr(server, "_parse_uploaded_pie_curves", lambda *args: pytest.fail("parsed oversized upload"))
+    client = _client()
+    for route in ("/spectrum/read", "/spectrum/peaks", "/api/pie/upload_curve"):
+        response = client.post(route, content=b"12345", params={"database": str(database)})
+        assert response.status_code == 413, route
+
+
+@pytest.mark.parametrize("route", ["/spectrum/read", "/spectrum/peaks"])
+def test_spectrum_decode_errors_are_bad_requests(route, tmp_path, monkeypatch):
+    monkeypatch.setattr(server.tempfile, "tempdir", str(tmp_path))
+    assert _client().post(route, content=b"\xff").status_code == 400
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_isotope_rejects_invalid_formula():
+    assert _client().post("/isotope", json={"formula": "(H2O"}).status_code == 400
+
+
+def test_invalid_peak_detection_parameters_return_bad_request(monkeypatch):
+    def reject_parameters(*args, **kwargs):
+        raise ValueError("invalid peak detection parameters")
+
+    monkeypatch.setattr(server, "detect_peaks_in_range", reject_parameters)
+    response = _client().post("/spectrum/peaks", content=b"1\n2\n")
+    assert response.status_code == 400
+    assert response.json()["detail"] == "invalid peak detection parameters"
 
 
 def test_spectrum_upload_temp_file_is_removed(monkeypatch):
@@ -239,6 +296,49 @@ def test_upload_pie_curve_uses_allowed_database_root(tmp_path, monkeypatch):
     fitted_evidence = next(iter(fitted_artifacts["evidence"].values()))
     assert fitted_evidence["candidate_count"] == 1
     assert fitted_evidence["fit"] is not None
+
+
+def test_session_library_cap_unlinks_oldest_and_expired_fits_return_404(tmp_path, monkeypatch):
+    monkeypatch.setattr(jobs, "PICS_LIBRARIES", {})
+    monkeypatch.setattr(jobs, "PICS_LIBRARY_TTL_SECONDS", 0)
+    monkeypatch.setenv("BL03U_MAX_PICS_LIBRARIES", "2")
+    monkeypatch.setattr(server.tempfile, "tempdir", str(tmp_path))
+    client = _client()
+
+    def upload_library():
+        response = client.post("/api/pics/upload", params={"filename": "pics.csv"}, content=PICS_UPLOAD)
+        assert response.status_code == 200
+        return response.json()["library_id"]
+
+    first = upload_library()
+    path = Path(jobs.PICS_LIBRARIES[first].database_path)
+    response = client.post(
+        "/api/pie/upload_curve",
+        params={"library_id": first},
+        content=b"mz,energy,intensity\n18,11,1\n18,12,2\n",
+    )
+    assert response.status_code == 200
+    job_id = response.json()["job_id"]
+    try:
+        second, third = upload_library(), upload_library()
+        assert set(jobs.PICS_LIBRARIES) == {second, third}
+        assert {p.stem for p in path.parent.glob("*.sqlite")} == {second, third}
+        assert client.get("/api/pics/search", params={"library_id": first}).status_code == 404
+        for payload in ({}, {"species_ids": [1]}):
+            response = client.post(f"/api/pie/fit/{job_id}/18", json=payload)
+            assert response.status_code == 404
+            assert response.json()["detail"] == "SQLite PICS截面数据库不存在"
+            assert not path.exists()
+
+        # Age eviction still applies below the count limit.
+        monkeypatch.setattr(jobs, "PICS_LIBRARY_TTL_SECONDS", 60)
+        jobs.PICS_LIBRARIES[second].created_at -= 120
+        assert client.get("/api/pics/search", params={"library_id": second}).status_code == 404
+        assert set(jobs.PICS_LIBRARIES) == {third}
+        assert {p.stem for p in path.parent.glob("*.sqlite")} == {third}
+    finally:
+        with server.JOBS_LOCK:
+            server.JOBS.pop(job_id)
 
 
 def test_uploaded_pie_curve_exposes_each_precise_peak_separately(tmp_path, monkeypatch):

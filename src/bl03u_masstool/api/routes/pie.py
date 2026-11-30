@@ -37,9 +37,9 @@ def create_router(deps) -> APIRouter:
             if library_id:
                 raise HTTPException(status_code=404, detail="临时 PICS 工作库不存在，请重新上传 PICS 数据")
             raise exc
+        content = await request.body()
+        deps._check_upload_size(content)
         try:
-            content = await request.body()
-            deps._check_upload_size(content)
             analysis_df = deps._parse_uploaded_pie_curves(content, filename)
             curves = deps.build_pie_curves(analysis_df)
             if not curves:
@@ -185,8 +185,16 @@ def create_router(deps) -> APIRouter:
         nominal_mz = int(curve.get("mz_rounded", curve["mz"]))
         database_path = Path(job.database_path)
         selected_ids = payload.species_ids if payload and payload.species_ids else []
+        # Eviction unlinks session databases under this same lock. Keep the
+        # existence check and database read together, then fit outside the lock.
+        with deps.PICS_LIBRARIES_LOCK:
+            if not database_path.is_file():
+                raise HTTPException(status_code=404, detail="SQLite PICS截面数据库不存在")
+            if selected_ids:
+                species = deps._load_species_records_by_ids(database_path, selected_ids)
+            else:
+                database = deps._load_species_database_cached(str(database_path), database_path.stat().st_mtime)
         if selected_ids:
-            species = deps._load_species_records_by_ids(database_path, selected_ids)
             if not species:
                 raise HTTPException(status_code=400, detail="未找到可拟合的 PICS 候选")
             wrong_mz = sorted(
@@ -209,7 +217,6 @@ def create_router(deps) -> APIRouter:
             fit_model["selection_mode"] = "manual"
             fit_model["selected_species_ids"] = [int(value) for value in selected_ids]
         else:
-            database = deps._load_species_database_cached(str(database_path), database_path.stat().st_mtime)
             fit_model = deps.identify_species_for_mz_with_curve(
                 database,
                 nominal_mz,

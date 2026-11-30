@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import logging
 import os
 from pathlib import Path
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 from fastapi import HTTPException
 
@@ -60,22 +61,31 @@ def get_pics_library(library_id: Optional[str]) -> Optional[PicsLibrary]:
 
 
 def cleanup_expired_pics_libraries() -> None:
-    if PICS_LIBRARY_TTL_SECONDS <= 0:
-        return
-    now = time.time()
-    expired: List[PicsLibrary] = []
     with PICS_LIBRARIES_LOCK:
-        for library_id, library in list(PICS_LIBRARIES.items()):
-            if now - library.created_at > PICS_LIBRARY_TTL_SECONDS:
-                expired.append(library)
-        for library in expired:
-            library_id = library.id
-            PICS_LIBRARIES.pop(library_id, None)
-    for library in expired:
+        _prune_pics_libraries_locked()
+
+
+def register_pics_library(library: PicsLibrary) -> None:
+    """Publish a session library and enforce retention in one operation."""
+    with PICS_LIBRARIES_LOCK:
+        PICS_LIBRARIES[library.id] = library
+        _prune_pics_libraries_locked()
+
+
+def _prune_pics_libraries_locked() -> None:
+    limit = max(1, int(os.environ.get("BL03U_MAX_PICS_LIBRARIES", "50")))
+    now = time.time()
+    oldest_first = sorted(PICS_LIBRARIES.values(), key=lambda item: item.created_at)
+    overflow = len(oldest_first) - limit
+    for index, library in enumerate(oldest_first):
+        expired = PICS_LIBRARY_TTL_SECONDS > 0 and now - library.created_at > PICS_LIBRARY_TTL_SECONDS
+        if index >= overflow and not expired:
+            break
+        del PICS_LIBRARIES[library.id]
         try:
             Path(library.database_path).unlink(missing_ok=True)
-        except Exception:
-            pass
+        except OSError:
+            logging.getLogger(__name__).warning("Could not remove session PICS database %s", library.id, exc_info=True)
 
 
 def get_job(job_id: str) -> PieJob:
@@ -142,5 +152,6 @@ __all__ = [
     "get_pics_library",
     "job_ttl_seconds",
     "max_jobs",
+    "register_pics_library",
     "update_job",
 ]
