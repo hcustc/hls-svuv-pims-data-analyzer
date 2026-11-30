@@ -152,15 +152,15 @@ def test_integration_requires_registered_coordinate_convention(tmp_path, damage)
         manifest.unlink()
     elif damage == "missing_registration_field":
         registry = peak_set_registry_path(tmp_path)
-        data = json.loads(registry.read_text())
+        data = json.loads(registry.read_text(encoding="utf-8"))
         del data["peak_sets"][0]["metadata"]["peak_coordinates"]
-        registry.write_text(json.dumps(data))
+        registry.write_text(json.dumps(data), encoding="utf-8")
     else:
-        data = yaml.safe_load(manifest.read_text())
+        data = yaml.safe_load(manifest.read_text(encoding="utf-8"))
         del data["peak_coordinates"]
         if damage == "changed":
             data["peak_coordinates"] = "array_index"
-        manifest.write_text(yaml.safe_dump(data))
+        manifest.write_text(yaml.safe_dump(data), encoding="utf-8")
     with pytest.raises(ValueError, match="peak_coordinates"):
         load_scan_integration_peaks(path, Calibration(), [])
 
@@ -170,7 +170,7 @@ def test_unregistered_manual_csv_retains_array_indices(tmp_path):
     from bl03u_masstool.core.peak_ranges import load_scan_integration_peaks
 
     path = tmp_path / "manual.csv"
-    path.write_text("mz,left_bound,right_bound\n10,2,4\n")
+    path.write_text("mz,left_bound,right_bound\n10,2,4\n", encoding="utf-8")
     peak, = load_scan_integration_peaks(path, Calibration(), [])
     assert (peak.left_bound, peak.right_bound) == (2, 4)
 

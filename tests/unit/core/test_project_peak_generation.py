@@ -111,7 +111,7 @@ def test_joint_project_generation_persists_source_rows_and_file_coordinates(tmp_
     assert list(frame) == ["label", "peak_index", "mz", "left_bound", "right_bound"]
     assert list(frame.peak_index) == [4121, 4421]
     assert all(frame.left_bound < frame.peak_index) and all(frame.peak_index < frame.right_bound)
-    manifest = yaml.safe_load(approved.with_suffix(".manifest.yaml").read_text())
+    manifest = yaml.safe_load(approved.with_suffix(".manifest.yaml").read_text(encoding="utf-8"))
     assert manifest["source"]["time_offset"] == 4001
     joint = manifest["joint"]
     assert joint["algorithm"] == "joint" and joint["profile_algorithm"] == "tof_physics"

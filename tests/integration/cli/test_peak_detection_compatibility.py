@@ -21,11 +21,11 @@ def test_old_detector_settings_migrate_through_public_entrypoints(tmp_path, old_
     expected = {"algorithm": "tof_physics", **current}
     old = {"algorithm": old_name, **current, **obsolete}
     path = tmp_path / "peak_detection.yaml"
-    path.write_text(yaml.safe_dump({"peak_detection": old}))
+    path.write_text(yaml.safe_dump({"peak_detection": old}), encoding="utf-8")
     config = load_peak_detection_config(path)
     assert config.to_peak_kwargs() == expected
     save_peak_detection_config(config, path)
-    assert yaml.safe_load(path.read_text())["peak_detection"] == expected
+    assert yaml.safe_load(path.read_text(encoding="utf-8"))["peak_detection"] == expected
 
     path = tmp_path / "project.yaml"
     for project in (
@@ -34,11 +34,11 @@ def test_old_detector_settings_migrate_through_public_entrypoints(tmp_path, old_
         {"peak_detection": old},
         {"peak_algorithm": old_name, **obsolete, **current},
     ):
-        path.write_text(yaml.safe_dump(project))
+        path.write_text(yaml.safe_dump(project), encoding="utf-8")
         settings = load_project_settings(path)
         assert settings.to_peak_detection_config().to_peak_kwargs() == expected
         save_project_settings(settings, path)
-        assert yaml.safe_load(path.read_text())["function_defaults"]["peak_detection"] == expected
+        assert yaml.safe_load(path.read_text(encoding="utf-8"))["function_defaults"]["peak_detection"] == expected
 
     payload = PieStartPayload(folder="scan", **old)
     assert payload.algorithm == "tof_physics" and payload.tof_min_snr == 4.5
@@ -65,12 +65,12 @@ def test_existing_chlorophenol_project_loads_and_can_save_a_migrated_copy(tmp_pa
     source = Path(__file__).resolve().parents[4] / "datasets/Project_C6H5ClO/config/project.yaml"
     if not source.is_file():
         pytest.skip("External Project_C6H5ClO validation project unavailable")
-    original = yaml.safe_load(source.read_text())
+    original = yaml.safe_load(source.read_text(encoding="utf-8"))
     settings = load_project_settings(source)
     loaded = settings.to_peak_detection_config().to_peak_kwargs()
     assert loaded["algorithm"] == "tof_physics"
     assert loaded["detection_min_idx"] == original["function_defaults"]["peak_detection"]["detection_min_idx"]
     copy = tmp_path / "project.yaml"
     save_project_settings(settings, copy)
-    assert yaml.safe_load(copy.read_text())["function_defaults"]["peak_detection"] == loaded
+    assert yaml.safe_load(copy.read_text(encoding="utf-8"))["function_defaults"]["peak_detection"] == loaded
     assert load_project_settings(copy).project_name == settings.project_name

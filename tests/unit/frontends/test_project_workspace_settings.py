@@ -5294,7 +5294,7 @@ def test_imported_array_windows_round_trip_through_workbench_project_save(
     axis = np.arange(4001, 4201)
     np.savetxt(scan, np.column_stack([axis, axis]), header="\n".join(["header"] * 10), comments="")
     external = tmp_path / "external.csv"
-    external.write_text("label,peak_index,mz,left_bound,right_bound\nA,30,10,28,32\n")
+    external.write_text("label,peak_index,mz,left_bound,right_bound\nA,30,10,28,32\n", encoding="utf-8")
     imported = import_peak_set(tmp_path, external)
     ps = ProjectSettings(output_dir=str(tmp_path), active_peak_set_id=imported.peak_set_id,
                          manual_peak_file=str(verify_peak_set(tmp_path, imported)))
@@ -5311,7 +5311,7 @@ def test_imported_array_windows_round_trip_through_workbench_project_save(
         if open_before_spectrum:
             assert window.open_project_peak_ranges(settings=ps, show_feedback=False)
             window.save()
-            manifest = yaml.safe_load(exported.with_suffix(".manifest.yaml").read_text())
+            manifest = yaml.safe_load(exported.with_suffix(".manifest.yaml").read_text(encoding="utf-8"))
             assert manifest["peak_coordinates"] == "array_index"
         window.lineEdit.setText(str(scan))
         window.plot_graph(trim_start=10)
