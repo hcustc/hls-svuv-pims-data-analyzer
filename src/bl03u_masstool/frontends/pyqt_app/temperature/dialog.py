@@ -1,14 +1,14 @@
 from __future__ import annotations
 
+import hashlib
+import json
+import logging
+import re
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import asdict
 from datetime import datetime
-import hashlib
-import json
-import logging
 from pathlib import Path
-import re
 
 import numpy as np
 import pandas as pd
@@ -21,8 +21,8 @@ from bl03u_masstool.core.curve_database import (
     mark_curve_datasets_stale,
     project_curve_database_path,
     reactivate_curve_dataset_for_analysis,
-    set_curve_dataset_validity,
     set_current_curve_dataset,
+    set_curve_dataset_validity,
     store_curve_dataset_version,
 )
 from bl03u_masstool.core.curve_repository import (
@@ -30,9 +30,12 @@ from bl03u_masstool.core.curve_repository import (
     SQLiteCurveRepository,
     validate_repository_round_trip,
 )
+from bl03u_masstool.core.mole_fraction import (
+    parse_expansion_factors_from_result,
+)
+from bl03u_masstool.core.normalization import NormalizationSettings
 from bl03u_masstool.core.output_paths import ensure_output_dir
 from bl03u_masstool.core.peak_sets import get_peak_set, resolve_active_peak_file
-from bl03u_masstool.core.normalization import NormalizationSettings
 from bl03u_masstool.core.project_settings import (
     ProjectSettings,
     ProjectSettingsManager,
@@ -46,33 +49,29 @@ from bl03u_masstool.core.temperature_scan import (
     compute_kr_expansion_factors,
     identify_product_energy_intervals,
 )
-from bl03u_masstool.core.mole_fraction import (
-    parse_expansion_factors_from_result,
-)
-from bl03u_masstool.frontends.pyqt_app.workers import WorkerThread
-from bl03u_masstool.frontends.pyqt_app.project_peak_workflow import (
-    prepare_project_peak_set,
-)
-from bl03u_masstool.frontends.pyqt_app.project_artifacts import record_project_artifact
-from bl03u_masstool.frontends.pyqt_app.temporary_analysis_settings import (
-    ANALYSIS_PARAMETER_FIELDS,
-    TEMPORARY_SHARED_PARAMETER_FIELDS,
-    AnalysisSettingsDialog,
-    build_temporary_settings,
-)
-from bl03u_masstool.frontends.pyqt_app.common.widgets import (
-    AnalysisEmptyState,
-    AnalysisProgressState,
-    DataFrameTableMixin,
-    ElidedLabel,
-)
 from bl03u_masstool.frontends.pyqt_app.common.plot_spec import (
     CurveSeries,
     ScientificPlotSpec,
     SeriesRole,
 )
 from bl03u_masstool.frontends.pyqt_app.common.static_plot import StaticCurvePlot
-
+from bl03u_masstool.frontends.pyqt_app.common.widgets import (
+    AnalysisEmptyState,
+    AnalysisProgressState,
+    DataFrameTableMixin,
+    ElidedLabel,
+)
+from bl03u_masstool.frontends.pyqt_app.project_artifacts import record_project_artifact
+from bl03u_masstool.frontends.pyqt_app.project_peak_workflow import (
+    prepare_project_peak_set,
+)
+from bl03u_masstool.frontends.pyqt_app.temporary_analysis_settings import (
+    ANALYSIS_PARAMETER_FIELDS,
+    TEMPORARY_SHARED_PARAMETER_FIELDS,
+    AnalysisSettingsDialog,
+    build_temporary_settings,
+)
+from bl03u_masstool.frontends.pyqt_app.workers import WorkerThread
 
 logger = logging.getLogger(__name__)
 
@@ -1435,8 +1434,6 @@ class TemperatureScanDialog(QtWidgets.QWidget, DataFrameTableMixin):
             "calibration": ps.to_calibration(),
             "cache_dir": self._temperature_cache_dir(),
             "peak_config": peak_config,
-            "threshold_end": peak_config.threshold_end,
-            "min_intensity": peak_config.min_intensity,
             "reference_mode": ps.temp_reference_mode,
             "integration_method": integration_method,
             "prefer_gaussian": integration_method == "gaussian",
@@ -1494,24 +1491,8 @@ class TemperatureScanDialog(QtWidgets.QWidget, DataFrameTableMixin):
             folder,
             calibration=params["calibration"],
             algorithm=peak_config.algorithm,
-            threshold_end=params["threshold_end"],
-            min_intensity=params["min_intensity"],
+            tof_min_snr=peak_config.tof_min_snr,
             detection_min_idx=peak_config.detection_min_idx,
-            nearby_peak_window=peak_config.nearby_peak_window,
-            duplicate_window=peak_config.duplicate_window,
-            weak_tail_early_window=peak_config.weak_tail_early_window,
-            weak_tail_late_window=peak_config.weak_tail_late_window,
-            weak_tail_ratio=peak_config.weak_tail_ratio,
-            gaussian_window_max=peak_config.gaussian_window_max,
-            gaussian_boundary_scale=peak_config.gaussian_boundary_scale,
-            boundary_padding=peak_config.boundary_padding,
-            prominence_ratio=peak_config.prominence_ratio,
-            smoothing_window=peak_config.smoothing_window,
-            smoothing_poly_order=peak_config.smoothing_poly_order,
-            baseline_window=peak_config.baseline_window,
-            baseline_percentile=peak_config.baseline_percentile,
-            min_peak_width=peak_config.min_peak_width,
-            max_peak_width=peak_config.max_peak_width,
             prefer_gaussian=params["prefer_gaussian"],
             integration_method=params["integration_method"],
             reference_mode=params["reference_mode"],
@@ -1522,12 +1503,6 @@ class TemperatureScanDialog(QtWidgets.QWidget, DataFrameTableMixin):
             mass_discrimination=params["mass_discrimination"],
             light_source=params["light_source"],
             expansion_factors=params["expansion_factors"],
-            vote_threshold=peak_config.vote_threshold,
-            min_intensity_for_single_vote=peak_config.min_intensity_for_single_vote,
-            mz_tolerance=peak_config.mz_tolerance,
-            cwt_snr_threshold=peak_config.cwt_snr_threshold,
-            cwt_wavelet_max_width=peak_config.cwt_wavelet_max_width,
-            weak_tail_cutoff_idx=peak_config.weak_tail_cutoff_idx,
             temp_curve_class_change_threshold=ps.temp_curve_class_change_threshold,
             temp_curve_class_peak_fraction=ps.temp_curve_class_peak_fraction,
             replicate_mode=params["replicate_mode"],
@@ -2319,8 +2294,6 @@ class TemperatureScanDialog(QtWidgets.QWidget, DataFrameTableMixin):
             return
 
         peak_config = ps.to_peak_detection_config()
-        threshold_end = peak_config.threshold_end
-        min_intensity = peak_config.min_intensity
         reference_mode = ps.temp_reference_mode
         integration_method = ps.temp_integration_method
         prefer_gaussian = integration_method == "gaussian"
@@ -2356,24 +2329,16 @@ class TemperatureScanDialog(QtWidgets.QWidget, DataFrameTableMixin):
         self.worker = WorkerThread(
             lambda: compute_kr_expansion_factors(
                 folder,
+                algorithm=peak_config.algorithm,
+                tof_min_snr=peak_config.tof_min_snr,
                 calibration=ps.to_calibration(),
                 kr_mz=kr_mz,
                 manual_peak_path=manual_peak_path,
                 light_source=light_source,
-                threshold_end=threshold_end,
-                min_intensity=min_intensity,
                 prefer_gaussian=prefer_gaussian,
                 integration_method=integration_method,
                 reference_mode=reference_mode,
                 detection_min_idx=peak_config.detection_min_idx,
-                nearby_peak_window=peak_config.nearby_peak_window,
-                duplicate_window=peak_config.duplicate_window,
-                weak_tail_early_window=peak_config.weak_tail_early_window,
-                weak_tail_late_window=peak_config.weak_tail_late_window,
-                weak_tail_ratio=peak_config.weak_tail_ratio,
-                gaussian_window_max=peak_config.gaussian_window_max,
-                gaussian_boundary_scale=peak_config.gaussian_boundary_scale,
-                boundary_padding=peak_config.boundary_padding,
             ),
             self,
         )
@@ -3637,8 +3602,6 @@ class TemperatureScanDialog(QtWidgets.QWidget, DataFrameTableMixin):
     def run_analysis_sync(
         self,
         folder: str,
-        threshold_end: float,
-        min_intensity: float,
         *,
         prefer_gaussian: bool = True,
         integration_method: str = "sum_counts",
@@ -3658,17 +3621,7 @@ class TemperatureScanDialog(QtWidgets.QWidget, DataFrameTableMixin):
         return analyze_temperature_folder(
             folder,
             calibration=ps.to_calibration(),
-            threshold_end=threshold_end,
-            min_intensity=min_intensity,
             detection_min_idx=peak_config.detection_min_idx,
-            nearby_peak_window=peak_config.nearby_peak_window,
-            duplicate_window=peak_config.duplicate_window,
-            weak_tail_early_window=peak_config.weak_tail_early_window,
-            weak_tail_late_window=peak_config.weak_tail_late_window,
-            weak_tail_ratio=peak_config.weak_tail_ratio,
-            gaussian_window_max=peak_config.gaussian_window_max,
-            gaussian_boundary_scale=peak_config.gaussian_boundary_scale,
-            boundary_padding=peak_config.boundary_padding,
             prefer_gaussian=prefer_gaussian,
             integration_method=integration_method,
             reference_mode=reference_mode,

@@ -95,3 +95,15 @@ _Avoid_: Curve Result, Quantitative Result
 **Quantitative Result**:
 An optional result that reports a physically meaningful quantity, such as mole fraction or absolute PICS, from approved upstream evidence and declared quantitative assumptions.
 _Avoid_: Curve Result, qualitative interpretation
+
+**Peak Set**:
+An immutable, checksum-verified collection of peak centers and m/z or TOF integration windows registered in a Project. A generated or otherwise unconfirmed Peak Set remains a Candidate until a Scientific Analyst explicitly activates it as part of an Analysis Baseline.
+_Avoid_: Default peak file, mutable peak list
+
+**Physics-Based Peak Detection**:
+Peak localization and windowing based on raw TOF counting statistics, instrument width regularization (`tof_physics`), and drift-corrected evidence across scan rows (`detect_peaks_joint`). It produces Peak Set Candidates for Scientific Analyst review.
+_Avoid_: Black-box peak picking, auto-approved peaks
+
+**Uncertainty Estimate**:
+A quantitative estimate of statistical or propagated measurement uncertainty attached to integrated ion counts, normalized curves, or Candidate fits. It informs Scientific Analyst review as part of Project Evidence and cannot determine approval.
+_Avoid_: Confidence guarantee, automatic acceptance

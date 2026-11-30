@@ -6,7 +6,6 @@ from bl03u_masstool.core.temperature_scan import (
     build_temperature_curves,
 )
 
-
 pytestmark = pytest.mark.real_data
 
 
@@ -19,8 +18,6 @@ def test_real_temperature_fixture_builds_grouped_curves(bl03u_real_data_dir):
         folder,
         calibration=Calibration(),
         detection_min_idx=0,
-        threshold_end=2,
-        min_intensity=3,
         prefer_gaussian=False,
         reference_mode="sum",
     )

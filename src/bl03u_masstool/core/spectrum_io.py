@@ -1,12 +1,11 @@
 from __future__ import annotations
 
+import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
-import re
-from typing import Iterable
 
 import numpy as np
-
 
 FLOAT_RE = re.compile(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?")
 FILENAME_REPLICATE_RE = re.compile(r"^(?P<base>.+)-(?P<index>\d{3,})$")
@@ -19,7 +18,7 @@ class Spectrum:
     metadata_lines: list[str]
     path: str | None = None
 
-    def trimmed(self, start: int) -> "Spectrum":
+    def trimmed(self, start: int) -> Spectrum:
         start = max(0, int(start))
         if start == 0:
             return self
@@ -35,7 +34,7 @@ def _read_lines(path: str | Path) -> list[str]:
     last_error: UnicodeDecodeError | None = None
     for encoding in ("utf-8", "utf-8-sig", "gb18030"):
         try:
-            with open(path, "r", encoding=encoding) as handle:
+            with open(path, encoding=encoding) as handle:
                 return handle.readlines()
         except UnicodeDecodeError as exc:
             last_error = exc
@@ -176,6 +175,25 @@ def read_folder_spectra(
     trim_start: int = 4000,
 ) -> list[Spectrum]:
     return [read_spectrum(path, header_lines=10 if path.suffix.lower() == ".txt" else None, trim_start=trim_start) for path in list_spectrum_files(folder, suffixes)]
+
+
+def common_tof_axis(spectra: list[Spectrum]) -> np.ndarray:
+    """Validate and return the common prefix of unit-spaced TOF coordinates."""
+    length = min((len(s.y) for s in spectra), default=0)
+    if not length:
+        raise ValueError("spectrum files contain no numeric data")
+    axis = spectra[0].x[:length]
+    if len(axis) != length or not np.isfinite(axis).all() or not np.allclose(np.diff(axis), 1, rtol=0, atol=1e-8):
+        raise ValueError("joint detection requires a unit-spaced TOF axis")
+    if any(not np.array_equal(axis, s.x[:length]) for s in spectra[1:]):
+        raise ValueError("spectra have different TOF grids")
+    return axis
+
+
+def aligned_spectrum_matrix(spectra: list[Spectrum]) -> tuple[float, np.ndarray]:
+    """Stack the common acquisition range without shifting any samples."""
+    axis = common_tof_axis(spectra)
+    return float(axis[0]), np.stack([s.y[:len(axis)] for s in spectra])
 
 
 def sum_spectra(

@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-from dataclasses import asdict
 import hashlib
+from dataclasses import asdict
 
-import yaml
 import pytest
+import yaml
 
 import bl03u_masstool.core.project_settings as project_settings_module
 from bl03u_masstool.core.project_settings import (
@@ -88,8 +88,7 @@ def test_project_settings_round_trip_preserves_nested_yaml_fields(tmp_path):
         selected_elements=["C", "H", "O"],
         peak_algorithm="cwt",
         detection_min_idx=123,
-        threshold_end=4.5,
-        min_intensity=6.7,
+        tof_min_snr=6.7,
         pie_energy_decimals=2,
         pie_recursive=False,
         pie_prefer_gaussian=False,
@@ -162,8 +161,7 @@ def test_project_settings_round_trip_preserves_nested_yaml_fields(tmp_path):
     assert loaded.selected_elements == settings.selected_elements
     assert loaded.peak_algorithm == settings.peak_algorithm
     assert loaded.detection_min_idx == settings.detection_min_idx
-    assert loaded.threshold_end == settings.threshold_end
-    assert loaded.min_intensity == settings.min_intensity
+    assert loaded.tof_min_snr == settings.tof_min_snr
     assert loaded.pie_energy_decimals == settings.pie_energy_decimals
     assert loaded.pie_recursive is False
     assert loaded.pie_prefer_gaussian is False
@@ -397,7 +395,7 @@ def test_load_project_settings_accepts_saved_yaml_key_names(tmp_path):
     assert loaded.cal_b == 2.0
     assert loaded.cal_c == 3.0
     assert loaded.calibration_points == [{"tof": 1, "mz": 2}]
-    assert loaded.peak_algorithm == "cwt"
+    assert loaded.peak_algorithm == "tof_physics"
     assert loaded.detection_min_idx == 321
     assert loaded.pie_energy_decimals == 3
 
@@ -494,10 +492,10 @@ def test_manager_no_project_state_exposes_only_factory_snapshots():
     manager.clear_project_path()
 
     one = manager.snapshot()
-    one.min_intensity = 123.0
+    one.tof_min_snr = 123.0
     two = manager.snapshot()
 
-    assert two.min_intensity != 123.0
+    assert two.tof_min_snr != 123.0
     with pytest.raises(RuntimeError, match="No active project"):
         manager.get()
     with pytest.raises(RuntimeError, match="without an active project"):

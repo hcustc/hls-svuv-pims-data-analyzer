@@ -1,49 +1,17 @@
-import sqlite3
 
 import numpy as np
 import pandas as pd
 import pytest
 
-from bl03u_masstool.core.calibration import Calibration, fit_quadratic_calibration
-from bl03u_masstool.core.cwt_peak_detection import CwtPeakDetectionConfig, detect_peaks_cwt
-from bl03u_masstool.core.config import load_calibration_config, load_calibration_points, species_database_path
-from bl03u_masstool.core.integration import integrate_peak, load_peak_config
-from bl03u_masstool.core.isotope import (
-    calculate_isotope_distribution,
-    formula_monoisotopic_mass,
-    formula_nominal_mass,
-    generate_formula_candidates,
-    parse_element_count_ranges,
-    parse_formula,
-)
-from bl03u_masstool.core.nist_webbook import (
-    NistWebBookClient,
-    infer_nist_search_type,
-    parse_ionization_energy_determinations,
-    parse_ionization_energy_summary,
-    pick_evaluated_ie,
-)
-from bl03u_masstool.core.normalization import extract_light_intensity
-from bl03u_masstool.core import peak_detection as peak_detection_module
-from bl03u_masstool.core.peak_detection import GaussianFit, Peak, detect_peaks_ensemble, detect_peaks_in_range, detect_peaks_prominence
-from bl03u_masstool.core.peak_ranges import load_peak_ranges
+from bl03u_masstool.core.calibration import Calibration
 from bl03u_masstool.core.pie_analysis import (
     analyze_multiple_pie_folders,
     analyze_pie_folder,
     build_pie_curves,
     build_pie_ratio_curve,
     discover_pie_segment_folders,
-    fit_species_combination_with_curve,
     inspect_pie_source_segments,
-    load_species_database,
     merge_pie_segments,
-    save_species_database_sqlite,
-)
-from bl03u_masstool.core.temperature_scan import (
-    analyze_temperature_folder,
-    build_temperature_curves,
-    classify_temperature_curve,
-    compute_kr_expansion_factors,
 )
 
 
@@ -74,15 +42,13 @@ def test_analyze_pie_folder_builds_selectable_curves(tmp_path):
         calibration=Calibration(a=0, b=1, c=0),
         recursive=True,
         detection_min_idx=0,
-        threshold_end=0.5,
-        min_intensity=3,
         prefer_gaussian=False,
     )
     curves = build_pie_curves(df)
     curve_key, curve = next(iter(curves.items()))
-    assert curve_key == pytest.approx(22.0)
+    assert curve_key == pytest.approx(23.0)  # index 22 on the one-based file TOF axis
     assert curve["mz"] == pytest.approx(curve_key)
-    assert curve["mz_rounded"] == 22
+    assert curve["mz_rounded"] == 23
     assert curve["energies"] == [11.0, 12.0]
 
 
@@ -742,8 +708,6 @@ def test_pie_skips_files_without_parseable_energy(tmp_path, caplog):
             calibration=Calibration(a=0, b=1, c=0),
             recursive=False,
             detection_min_idx=0,
-            threshold_end=0.5,
-            min_intensity=3,
             prefer_gaussian=False,
         )
 
@@ -761,16 +725,14 @@ def test_analyze_pie_folder_uses_asc_files_by_default(tmp_path):
         calibration=Calibration(a=0, b=1, c=0),
         recursive=True,
         detection_min_idx=0,
-        threshold_end=0.5,
-        min_intensity=3,
         prefer_gaussian=False,
         photon_normalize=False,
         normalize_by_time=False,
     )
     curves = build_pie_curves(df)
     curve_key, curve = next(iter(curves.items()))
-    assert curve_key == pytest.approx(22.0)
-    assert curve["mz_rounded"] == 22
+    assert curve_key == pytest.approx(23.0)  # index 22 on the one-based file TOF axis
+    assert curve["mz_rounded"] == 23
     assert curve["energies"] == [11.0, 12.0]
 
 
@@ -815,7 +777,7 @@ def test_merge_pie_segments_preserves_multiple_precise_peaks_per_nominal_mass():
     def segment(energies, peak_rows):
         rows = []
         for exact_mz, left_bound, right_bound, intensities in peak_rows:
-            for energy, intensity in zip(energies, intensities):
+            for energy, intensity in zip(energies, intensities, strict=False):
                 rows.append(
                     {
                         "energy": energy,

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import Iterable, Sequence
 
 import numpy as np
 
@@ -19,6 +19,9 @@ class Calibration:
 
     def mz_to_tof(self, mz: float) -> float:
         return mz_to_tof(mz, self.a, self.b, self.c)
+
+
+DEFAULT_CALIBRATION = Calibration()
 
 
 def tof_to_mz(tof, a: float, b: float, c: float):

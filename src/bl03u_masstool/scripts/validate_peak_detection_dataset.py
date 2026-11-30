@@ -1,3 +1,5 @@
+# Standalone invocation adds src to sys.path before importing the package.
+# ruff: noqa: E402
 """Build a cumulative BL03U reference spectrum and validate peak detectors.
 
 The annotation table is treated as the union of peaks visible across all
@@ -11,9 +13,10 @@ import argparse
 import json
 import sys
 import time
+from collections.abc import Iterable
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -25,12 +28,12 @@ if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
 from bl03u_masstool.core.config import load_calibration_config, load_peak_detection_config
+from bl03u_masstool.core.joint_peak_detection import detect_peaks_joint
 from bl03u_masstool.core.peak_detection import Peak, detect_peaks_by_algorithm
 from bl03u_masstool.core.spectrum_io import list_spectrum_files, read_spectrum
 from bl03u_masstool.core.temperature_scan import extract_photon_energy, extract_temperature
 
-
-ALGORITHMS = ("legacy", "prominence", "cwt", "ensemble")
+EXTRA_CLUSTER_TOLERANCE = 20  # Scoring convention, in TOF bins.
 ANNOTATION_ALIASES = {
     "mz": ("mz", "m/z", "质量数 (m/z)", "质量数"),
     "tof": ("tof", "peak_index", "飞行时间"),
@@ -166,11 +169,9 @@ def evaluate(peaks: list[Peak], annotations: pd.DataFrame) -> tuple[dict[str, An
     return summary, matches, missed, extras
 
 
-def detect(profile: np.ndarray, algorithm: str, calibration: Any, peak_kwargs: dict[str, Any]) -> tuple[list[Peak], float]:
-    kwargs = dict(peak_kwargs)
-    kwargs["algorithm"] = algorithm
+def detect(profile: np.ndarray, calibration: Any, peak_kwargs: dict[str, Any]) -> tuple[list[Peak], float]:
     started = time.perf_counter()
-    peaks = detect_peaks_by_algorithm(profile, calibration=calibration, time_offset=1.0, **kwargs)
+    peaks = detect_peaks_by_algorithm(profile, calibration=calibration, time_offset=1.0, **peak_kwargs)
     return peaks, time.perf_counter() - started
 
 
@@ -255,12 +256,12 @@ def reference_intensity_match_rate(annotations: pd.DataFrame, summed: np.ndarray
 
 def format_metric_table(frame: pd.DataFrame) -> str:
     lines = [
-        "| 算法 | 检出 | 命中 | 漏检 | 额外候选 | 召回率 | 精确率 | F1 | 耗时(s) |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| 输入 | 算法 | 检出 | 命中 | 漏检 | 额外候选 | 召回率 | 精确率 | F1 | 耗时(s) |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for row in frame.itertuples(index=False):
         lines.append(
-            f"| {row.algorithm} | {row.detected_count} | {row.true_positive} | {row.missed_count} | "
+            f"| {row.profile} | {row.algorithm} | {row.detected_count} | {row.true_positive} | {row.missed_count} | "
             f"{row.extra_count} | {row.recall:.3f} | {row.precision:.3f} | {row.f1:.3f} | "
             f"{row.runtime_seconds:.3f} |"
         )
@@ -278,7 +279,6 @@ def write_report(
     normalized_interval_count: int,
     intensity_match_rate: float | None,
 ) -> None:
-    summed_metrics = profile_summary[profile_summary["profile"] == "sum"].copy()
     single_union = (
         recurrence.groupby("algorithm", as_index=False)
         .agg(
@@ -310,9 +310,9 @@ def write_report(
     lines.extend(
         [
             "",
-            "## 累计谱结果（当前项目参数）",
+            "## 单谱与多谱联合检测结果",
             "",
-            format_metric_table(summed_metrics),
+            format_metric_table(profile_summary),
             "",
             "## 跨温度并集覆盖",
             "",
@@ -327,10 +327,6 @@ def write_report(
         )
     configured = diagnostics["configured"]
     fitted = diagnostics["fitted_from_annotations"]
-    sum_by_algorithm = summed_metrics.set_index("algorithm")
-    mean_by_algorithm = profile_summary[profile_summary["profile"] == "mean"].set_index("algorithm")
-    ensemble_sum = sum_by_algorithm.loc["ensemble"]
-    ensemble_mean = mean_by_algorithm.loc["ensemble"]
     lines.extend(
         [
             "",
@@ -344,27 +340,12 @@ def write_report(
             f"拟合 MAE={fitted['mae_mz']:.6f} m/z。",
             "- 因此本报告用 TOF 区间评价寻峰，不用 m/z 容差混入标定误差；拟合系数仅作诊断，未改写项目标定。",
             "",
-            "## 结论与使用建议",
-            "",
-            f"- 若固定采用 12 张谱的累计强度，当前 ensemble 的召回率为 {ensemble_sum.recall:.2%}，"
-            f"适合作为“候选峰全集生成器”；但 {int(ensemble_sum.extra_count)} 个未匹配候选仍需人工确认，"
-            "不宜直接当成最终峰表。",
-            f"- 同一信号除以 12 后，ensemble 召回率从 {ensemble_sum.recall:.2%} 降至 "
-            f"{ensemble_mean.recall:.2%}。当前绝对强度阈值对累计张数和归一化方式敏感，"
-            "尚不足以作为跨数据集、跨采集时长的稳健默认算法。",
-            f"- 当前 CWT 在累计谱上仅命中 {int(sum_by_algorithm.loc['cwt'].true_positive)}/{len(annotations)}，"
-            "不应在现参数下承担补漏；建议改为真正的跨尺度脊线追踪，或先从 ensemble 中停用。",
-            "- 推荐工作流：先对原始谱做噪声/基线归一化；用累计谱生成并集候选；再回到各温度谱做区间积分；"
-            "按“多算法同意、跨温度重复出现、局部 SNR、峰形完整性”给候选分级，最后只让人工复核低置信和冲突峰。",
-            "- 下一轮优化应以本数据的 299 峰为固定验证集，同时报告召回率、未匹配候选数和强度缩放稳定性，"
-            "避免只优化单一召回率。",
-            "",
             "## 输出说明",
             "",
             "- `summed_spectrum.csv`：12 张谱逐点求和与均值。",
             "- `peak_ranges_core.csv`：人工峰表的四个核心字段，原始文件未改写。",
             "- `peak_integrals_by_temperature.csv` / `peak_integrals_summary.csv`：各人工区间积分及跨温度汇总。",
-            "- `profile_validation_summary.csv`：累计谱和均值谱的四算法指标。",
+            "- `profile_validation_summary.csv`：累计谱、均值谱和多谱联合检测指标。",
             "- `profile_missing_annotations.csv`：各算法未命中的人工峰。",
             "- `per_spectrum_validation.csv`：每张温度谱相对完整并集的覆盖情况。",
             "- `annotation_detection_recurrence.csv`：每个人工峰在多少张单谱中被检出。",
@@ -436,8 +417,7 @@ def run(dataset_dir: Path, spectra_subdir: str, output_subdir: str) -> Path:
 
     calibration = load_calibration_config(PROJECT_ROOT / "config" / "calibration.yaml")
     peak_config = load_peak_detection_config(PROJECT_ROOT / "config" / "peak_detection.yaml")
-    peak_kwargs = asdict(peak_config)
-    peak_kwargs.pop("algorithm", None)
+    peak_kwargs = peak_config.to_peak_kwargs()
     diagnostics = calibration_diagnostics(annotations, calibration)
     (output_dir / "calibration_diagnostics.yaml").write_text(
         yaml.safe_dump(diagnostics, allow_unicode=True, sort_keys=False),
@@ -447,43 +427,48 @@ def run(dataset_dir: Path, spectra_subdir: str, output_subdir: str) -> Path:
     profile_rows: list[dict[str, Any]] = []
     detail_rows: list[dict[str, Any]] = []
     missing_rows: list[dict[str, Any]] = []
-    for profile_name, profile in (("sum", summed), ("mean", mean)):
-        for algorithm in ALGORITHMS:
-            peaks, runtime = detect(profile, algorithm, calibration, peak_kwargs)
-            metrics, matches, missed, extras = evaluate(peaks, annotations)
-            profile_rows.append(
-                {"profile": profile_name, "algorithm": algorithm, **metrics, "runtime_seconds": runtime}
+    profiles = [
+        (name, peak_config.algorithm, *detect(profile, calibration, peak_kwargs))
+        for name, profile in (("sum", summed), ("mean", mean))
+    ]
+    started = time.perf_counter()
+    joint = detect_peaks_joint(matrix, calibration=calibration, time_offset=1.0, peak_config=peak_config)
+    profiles.append(("matrix", "joint", joint.peaks, time.perf_counter() - started))
+    for profile_name, algorithm, peaks, runtime in profiles:
+        metrics, matches, missed, extras = evaluate(peaks, annotations)
+        profile_rows.append(
+            {"profile": profile_name, "algorithm": algorithm, **metrics, "runtime_seconds": runtime}
+        )
+        for truth_index in missed:
+            truth = annotations.iloc[truth_index]
+            missing_rows.append(
+                {
+                    "profile": profile_name,
+                    "algorithm": algorithm,
+                    "truth_index": truth_index,
+                    "mz": truth.mz,
+                    "tof": truth.tof,
+                    "left_bound": truth.left_bound,
+                    "right_bound": truth.right_bound,
+                    "reference_intensity": truth.get("reference_intensity", np.nan),
+                }
             )
-            for truth_index in missed:
-                truth = annotations.iloc[truth_index]
-                missing_rows.append(
-                    {
-                        "profile": profile_name,
-                        "algorithm": algorithm,
-                        "truth_index": truth_index,
-                        "mz": truth.mz,
-                        "tof": truth.tof,
-                        "left_bound": truth.left_bound,
-                        "right_bound": truth.right_bound,
-                        "reference_intensity": truth.get("reference_intensity", np.nan),
-                    }
-                )
-            matched_by_detected = {item["detected_index"]: item for item in matches}
-            for detected_index, peak in enumerate(peaks):
-                match = matched_by_detected.get(detected_index)
-                detail_rows.append(
-                    {
-                        "profile": profile_name,
-                        "algorithm": algorithm,
-                        "detected_index": detected_index,
-                        "detected_time": peak.time,
-                        "detected_mz": peak.mz,
-                        "detected_intensity": peak.intensity,
-                        "truth_index": match["truth_index"] if match else np.nan,
-                        "center_error_samples": match["center_error_samples"] if match else np.nan,
-                        "matched": match is not None,
-                    }
-                )
+        matched_by_detected = {item["detected_index"]: item for item in matches}
+        for detected_index, peak in enumerate(peaks):
+            match = matched_by_detected.get(detected_index)
+            detail_rows.append(
+                {
+                    "profile": profile_name,
+                    "algorithm": algorithm,
+                    "detected_index": detected_index,
+                    "detected_time": peak.time,
+                    "detected_mz": peak.mz,
+                    "detected_intensity": peak.intensity,
+                    "truth_index": match["truth_index"] if match else np.nan,
+                    "center_error_samples": match["center_error_samples"] if match else np.nan,
+                    "matched": match is not None,
+                }
+            )
     profile_summary = pd.DataFrame(profile_rows)
     profile_summary.to_csv(output_dir / "profile_validation_summary.csv", index=False)
     pd.DataFrame(detail_rows).to_csv(output_dir / "profile_detection_details.csv", index=False)
@@ -492,59 +477,59 @@ def run(dataset_dir: Path, spectra_subdir: str, output_subdir: str) -> Path:
     per_spectrum_rows: list[dict[str, Any]] = []
     recurrence_rows: list[dict[str, Any]] = []
     unmatched_rows: list[dict[str, Any]] = []
-    for algorithm in ALGORITHMS:
-        detected_by_truth: dict[int, list[dict[str, Any]]] = {index: [] for index in range(len(annotations))}
-        algorithm_extras: list[dict[str, Any]] = []
-        for spectrum_index, record in enumerate(records):
-            peaks, runtime = detect(matrix[spectrum_index], algorithm, calibration, peak_kwargs)
-            metrics, matches, _, extras = evaluate(peaks, annotations)
-            per_spectrum_rows.append(
+    algorithm = peak_config.algorithm
+    detected_by_truth: dict[int, list[dict[str, Any]]] = {index: [] for index in range(len(annotations))}
+    algorithm_extras: list[dict[str, Any]] = []
+    for spectrum_index, record in enumerate(records):
+        peaks, runtime = detect(matrix[spectrum_index], calibration, peak_kwargs)
+        metrics, matches, _, extras = evaluate(peaks, annotations)
+        per_spectrum_rows.append(
+            {
+                "algorithm": algorithm,
+                "file": record["file"],
+                "temperature": record["temperature"],
+                "energy": record["energy"],
+                "detected_count": metrics["detected_count"],
+                "matched_to_union": metrics["true_positive"],
+                "unmatched_count": metrics["extra_count"],
+                "coverage_of_full_union": metrics["recall"],
+                "runtime_seconds": runtime,
+            }
+        )
+        for match in matches:
+            detected_by_truth[match["truth_index"]].append(
+                {
+                    "file": record["file"],
+                    "temperature": record["temperature"],
+                    "detected_time": match["detected_time"],
+                }
+            )
+        for detected_index in extras:
+            peak = peaks[detected_index]
+            algorithm_extras.append(
                 {
                     "algorithm": algorithm,
                     "file": record["file"],
                     "temperature": record["temperature"],
-                    "energy": record["energy"],
-                    "detected_count": metrics["detected_count"],
-                    "matched_to_union": metrics["true_positive"],
-                    "unmatched_count": metrics["extra_count"],
-                    "coverage_of_full_union": metrics["recall"],
-                    "runtime_seconds": runtime,
+                    "detected_time": float(peak.time),
+                    "detected_mz": float(peak.mz),
+                    "detected_intensity": float(peak.intensity),
                 }
             )
-            for match in matches:
-                detected_by_truth[match["truth_index"]].append(
-                    {
-                        "file": record["file"],
-                        "temperature": record["temperature"],
-                        "detected_time": match["detected_time"],
-                    }
-                )
-            for detected_index in extras:
-                peak = peaks[detected_index]
-                algorithm_extras.append(
-                    {
-                        "algorithm": algorithm,
-                        "file": record["file"],
-                        "temperature": record["temperature"],
-                        "detected_time": float(peak.time),
-                        "detected_mz": float(peak.mz),
-                        "detected_intensity": float(peak.intensity),
-                    }
-                )
-        for truth_index, detections in detected_by_truth.items():
-            truth = annotations.iloc[truth_index]
-            recurrence_rows.append(
-                {
-                    "algorithm": algorithm,
-                    "truth_index": truth_index,
-                    "mz": truth.mz,
-                    "tof": truth.tof,
-                    "detected_spectrum_count": len(detections),
-                    "temperatures": ";".join(f"{item['temperature']:g}" for item in detections),
-                }
-            )
-        for cluster in cluster_extra_detections(algorithm_extras, tolerance=float(peak_config.duplicate_window)):
-            unmatched_rows.append({"algorithm": algorithm, **cluster})
+    for truth_index, detections in detected_by_truth.items():
+        truth = annotations.iloc[truth_index]
+        recurrence_rows.append(
+            {
+                "algorithm": algorithm,
+                "truth_index": truth_index,
+                "mz": truth.mz,
+                "tof": truth.tof,
+                "detected_spectrum_count": len(detections),
+                "temperatures": ";".join(f"{item['temperature']:g}" for item in detections),
+            }
+        )
+    for cluster in cluster_extra_detections(algorithm_extras, tolerance=EXTRA_CLUSTER_TOLERANCE):
+        unmatched_rows.append({"algorithm": algorithm, **cluster})
 
     per_spectrum = pd.DataFrame(per_spectrum_rows)
     recurrence = pd.DataFrame(recurrence_rows)

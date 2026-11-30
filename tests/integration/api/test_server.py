@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import time
 from pathlib import Path
-import sqlite3
 from types import SimpleNamespace
 
 import numpy as np
@@ -15,7 +15,6 @@ from bl03u_masstool.api import app as server
 from bl03u_masstool.api import jobs
 from bl03u_masstool.core.config import PeakDetectionConfig
 from bl03u_masstool.core.spectrum_io import Spectrum
-
 
 PICS_UPLOAD = (
     b"mz,name,energy_ev,cross_section,ionization_energy\n"
@@ -136,7 +135,7 @@ def test_invalid_peak_detection_parameters_return_bad_request(monkeypatch):
     def reject_parameters(*args, **kwargs):
         raise ValueError("invalid peak detection parameters")
 
-    monkeypatch.setattr(server, "detect_peaks_in_range", reject_parameters)
+    monkeypatch.setattr(server, "detect_peaks_by_algorithm", reject_parameters)
     response = _client().post("/spectrum/peaks", content=b"1\n2\n")
     assert response.status_code == 400
     assert response.json()["detail"] == "invalid peak detection parameters"
@@ -170,12 +169,15 @@ def test_spectrum_upload_temp_file_is_removed(monkeypatch, filename, suffix):
     assert not paths[0].exists()
 
 
-def test_detect_peaks_endpoint_uses_calibration(monkeypatch):
+@pytest.mark.parametrize("override", [None, "legacy", "prominence", "cwt", "ensemble", "adaptive"])
+def test_detect_peaks_endpoint_uses_calibration(monkeypatch, override):
+    monkeypatch.setattr(server, "load_peak_detection_config", lambda: PeakDetectionConfig())
     class FakePeak:
         def to_dict(self):
             return {"mz": 18.0}
 
-    def fake_read_bl03u_txt(path):
+    def fake_read_bl03u_txt(path, trim_start=4000):
+        assert trim_start == 0
         return Spectrum(
             x=np.array([100.0, 101.0]),
             y=np.array([3.0, 8.0]),
@@ -183,22 +185,23 @@ def test_detect_peaks_endpoint_uses_calibration(monkeypatch):
             path=str(path),
         )
 
-    def fake_detect_peaks_in_range(y, *, calibration, detection_min_idx, time_offset):
+    def fake_detect_peaks_by_algorithm(y, *, calibration, detection_min_idx, time_offset, **kwargs):
         assert calibration.a == 1.0
         assert calibration.b == 2.0
         assert calibration.c == 3.0
-        assert detection_min_idx == 0
+        assert kwargs["algorithm"] == "tof_physics"
+        assert kwargs["tof_min_snr"] == (5.25 if override else 4.0)
+        assert detection_min_idx == (11 if override else 3000)
         assert time_offset == 100.0
         return [FakePeak()]
 
     monkeypatch.setattr(server, "read_bl03u_txt", fake_read_bl03u_txt)
-    monkeypatch.setattr(server, "detect_peaks_in_range", fake_detect_peaks_in_range)
+    monkeypatch.setattr(server, "detect_peaks_by_algorithm", fake_detect_peaks_by_algorithm)
 
-    response = _client().post(
-        "/spectrum/peaks",
-        params={"filename": "spectrum.txt", "a": 1.0, "b": 2.0, "c": 3.0},
-        content=b"1\n2\n",
-    )
+    params = {"filename": "spectrum.txt", "a": 1.0, "b": 2.0, "c": 3.0}
+    if override is not None:
+        params.update(algorithm=override, tof_min_snr=5.25, detection_min_idx=11, threshold_end=999)
+    response = _client().post("/spectrum/peaks", params=params, content=b"1\n2\n")
 
     assert response.status_code == 200
     assert response.json()["peaks"] == [{"mz": 18.0}]
@@ -414,16 +417,7 @@ def test_pie_start_job_passes_peak_detection_config(tmp_path, monkeypatch):
     peak_config = PeakDetectionConfig(
         algorithm="ensemble",
         detection_min_idx=17,
-        threshold_end=1.5,
-        min_intensity=2.5,
-        prominence_ratio=0.012,
-        smoothing_window=9,
-        baseline_window=401,
-        min_peak_width=2,
-        max_peak_width=44,
-        vote_threshold=0.75,
-        min_intensity_for_single_vote=8.0,
-        mz_tolerance=0.33,
+        tof_min_snr=5.5,
     )
 
     def fake_analyze_pie_folder(folder, **kwargs):
@@ -463,16 +457,9 @@ def test_pie_start_job_passes_peak_detection_config(tmp_path, monkeypatch):
         with server.JOBS_LOCK:
             server.JOBS.pop(job_id, None)
 
-    assert captured["algorithm"] == "ensemble"
+    assert captured["algorithm"] == "tof_physics"
+    assert captured["tof_min_snr"] == 5.5
     assert captured["detection_min_idx"] == 17
-    assert captured["prominence_ratio"] == 0.012
-    assert captured["smoothing_window"] == 9
-    assert captured["baseline_window"] == 401
-    assert captured["min_peak_width"] == 2
-    assert captured["max_peak_width"] == 44
-    assert captured["vote_threshold"] == 0.75
-    assert captured["min_intensity_for_single_vote"] == 8.0
-    assert captured["mz_tolerance"] == 0.33
     assert captured["normalize_by_time"] is False
 
 
@@ -506,3 +493,15 @@ def test_pie_summary_returns_time_scaling_and_isotope_qc_diagnostics():
         == "shared_robust_log_median"
     )
     assert summary["isotope_qc_status"] == "fail"
+
+
+def test_tof_physics_endpoint_reads_full_tof_grid():
+    x = np.arange(5000)
+    y = 50*np.exp(-0.5*((x-3500)/2.5)**2)
+    body = "\n".join(["Metadata"]*10 + [str(v) for v in y]).encode()
+    response = _client().post("/spectrum/peaks", params={"algorithm":"tof_physics"},content=body)
+    assert response.status_code == 200
+    [peak] = response.json()["peaks"]
+    assert peak["time"] == pytest.approx(3501,abs=0.5)
+    assert peak["left_bound"] < 3500 < peak["right_bound"]
+    assert _client().post("/spectrum/peaks",params={"algorithm":"unknown"},content=body).status_code==422

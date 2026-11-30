@@ -140,3 +140,37 @@ test("failed curve and export requests report the error and preserve the selecte
   assert.equal(element("all")["aria-pressed"], "true");
   assert.match(element("table-view").innerHTML, /<td>18<\/td>/);
 });
+
+
+test("automatic PIE persists physical controls and manual integration omits them", () => {
+  const { app, state, element } = openPage();
+  element("peak-source").value = "auto";
+  assert.equal(app.payloadFromForm().tof_min_snr, null);
+  element("tof-min-snr").value = "5.5";
+  element("detection-min-idx").value = "0";
+  const payload = app.payloadFromForm();
+  assert.equal(payload.tof_min_snr, 5.5);
+  assert.equal(payload.detection_min_idx, 0);
+  assert.equal("algorithm" in payload, false);
+  app.saveWebProjectSettings(state.projectSettings);
+  state.projectSettings = app.loadWebProjectSettings();
+  app.applyProjectSettingsToForms();
+  assert.equal(Number(element("tof-min-snr").value), 5.5);
+  element("peak-source").value = "manual";
+  assert.equal("tof_min_snr" in app.payloadFromForm(), false);
+});
+
+test("stored detector names and thresholds migrate without changing other PIE settings", () => {
+  const { app } = openPage();
+  const restored = app.mergeWebProjectSettings({
+    function_params: {
+      peak_detection: { algorithm: "ensemble", vote_threshold: 0.7, tof_min_snr: 5 },
+      pie: { energy_decimals: 3 },
+    },
+  });
+  const peak = restored.function_params.peak_detection;
+  assert.equal(peak.tof_min_snr, 5);
+  assert.equal(peak.detection_min_idx, null);
+  assert.deepEqual(Object.keys(peak).sort(), ["detection_min_idx", "tof_min_snr"]);
+  assert.equal(restored.function_params.pie.energy_decimals, 3);
+});

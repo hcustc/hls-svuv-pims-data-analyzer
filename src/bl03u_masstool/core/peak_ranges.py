@@ -1,15 +1,16 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
-import re
 from typing import Any
 
 import pandas as pd
 import yaml
 
-from .calibration import Calibration
+from .calibration import DEFAULT_CALIBRATION, Calibration
 from .peak_detection import Peak
+from .spectrum_io import Spectrum, common_tof_axis
 
 
 @dataclass(frozen=True)
@@ -42,7 +43,7 @@ COLUMN_ALIASES = {
 }
 
 
-def load_peak_ranges(path: str | Path, *, calibration: Calibration = Calibration()) -> list[PeakRange]:
+def load_peak_ranges(path: str | Path, *, calibration: Calibration = DEFAULT_CALIBRATION) -> list[PeakRange]:
     """Load manually curated peak ranges from YAML, CSV, or Excel."""
     path = Path(path)
     suffix = path.suffix.lower()
@@ -57,16 +58,33 @@ def load_peak_ranges(path: str | Path, *, calibration: Calibration = Calibration
     return peak_ranges_from_records(records, calibration=calibration)
 
 
-def peak_ranges_to_peaks(ranges: list[PeakRange]) -> list[Peak]:
+def load_scan_integration_peaks(path: str | Path, calibration: Calibration, spectra: list[Spectrum]) -> list[Peak]:
+    """Translate explicitly TOF-based project CSVs to the integrating scan's array axis.
+
+    Imported ranges without a declared coordinate system retain their original
+    array-index convention. The measured TOF and calibrated mass stay in file units.
+    """
+    path = Path(path)
+    manifest_path = path.with_suffix(".manifest.yaml")
+    offset = 0.0
+    if manifest_path.is_file():
+        with manifest_path.open(encoding="utf-8") as handle:
+            manifest = yaml.safe_load(handle) or {}
+        if manifest.get("peak_coordinates") == "file_tof":
+            offset = float(common_tof_axis(spectra)[0])
+    return peak_ranges_to_peaks(load_peak_ranges(path, calibration=calibration), time_offset=offset)
+
+
+def peak_ranges_to_peaks(ranges: list[PeakRange], *, time_offset: float = 0.0) -> list[Peak]:
     return [
         Peak(
-            index=item.peak_index,
+            index=round(item.peak_index-time_offset),
             time=float(item.peak_index),
             mz=float(item.mz),
             intensity=0.0,
             fwhm=float(item.right_bound - item.left_bound),
-            left_bound=int(item.left_bound),
-            right_bound=int(item.right_bound),
+            left_bound=round(item.left_bound-time_offset),
+            right_bound=round(item.right_bound-time_offset),
             is_auto=False,
             gaussian_params=None,
             species=item.label,
@@ -75,7 +93,7 @@ def peak_ranges_to_peaks(ranges: list[PeakRange]) -> list[Peak]:
     ]
 
 
-def peak_ranges_from_records(records: list[dict[str, Any]], *, calibration: Calibration = Calibration()) -> list[PeakRange]:
+def peak_ranges_from_records(records: list[dict[str, Any]], *, calibration: Calibration = DEFAULT_CALIBRATION) -> list[PeakRange]:
     ranges: list[PeakRange] = []
     for row_index, raw_record in enumerate(records, start=1):
         record = _normalize_record(raw_record)

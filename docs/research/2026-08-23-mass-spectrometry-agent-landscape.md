@@ -78,12 +78,12 @@
 3. PIE job 使用显式 `job_id`；artifact 接口返回 manifest 和 m/z 级 evidence；拟合后重建证据对象。CLI 的 `pie`、`temperature`、`formula` 也可输出结构化文件。
 4. 路径访问有 allowed roots，上传有大小限制，服务器 PICS 写入有 admin token；这些是最小安全基础。
 5. 项目语义已经比多数原型完整：
-   - [ADR-0001](../adr/0001-agent-assistance-with-scientific-analyst-control.md)：Agent 执行/重放/检查确定性步骤，Scientific Analyst 掌握校准、峰集激活、物种、数据库变更和解释；
-   - [ADR-0002](../adr/0002-require-project-scope-for-agent-analysis.md)：正式分析必须绑定 Project 和 committed config；无项目调用只能是 provisional Exploratory Run；
-   - [ADR-0005](../adr/0005-scientific-equivalence-across-call-surfaces.md)：桌面、CLI、API 必须数值等价；
-   - [ADR-0007](../adr/0007-automation-produces-reviewable-candidates.md)：自动化产物是可审阅 Candidate，不能覆盖 Analysis Baseline；
-   - [ADR-0013](../adr/0013-long-running-analysis-is-observable-cancellable-and-recoverable.md)：长任务应可观测、取消与恢复；
-   - [ADR-0015](../adr/0015-snapshot-external-scientific-references.md)：外部参考必须记录来源、查询、时间和确认快照。
+   - [ADR-0001](../adr/superseded/0001-agent-assistance-with-scientific-analyst-control.md)（现由 [ADR-0016](../adr/0016-analyst-authority-and-candidate-workflow.md) 取代）：Agent 执行/重放/检查确定性步骤，Scientific Analyst 掌握校准、峰集激活、物种、数据库变更和解释；
+   - [ADR-0002](../adr/superseded/0002-require-project-scope-for-agent-analysis.md)（现由 [ADR-0017](../adr/0017-project-scope-config-hierarchy-and-authoritative-lineage.md) 取代）：正式分析必须绑定 Project 和 committed config；无项目调用只能是 provisional Exploratory Run；
+   - [ADR-0005](../adr/superseded/0005-scientific-equivalence-across-call-surfaces.md)（现由 [ADR-0019](../adr/0019-cross-surface-equivalence-and-fail-closed-validation.md) 取代）：桌面、CLI、API 必须数值等价；
+   - [ADR-0007](../adr/superseded/0007-automation-produces-reviewable-candidates.md)（现由 [ADR-0016](../adr/0016-analyst-authority-and-candidate-workflow.md) 取代）：自动化产物是可审阅 Candidate，不能覆盖 Analysis Baseline；
+   - [ADR-0013](../adr/superseded/0013-long-running-analysis-is-observable-cancellable-and-recoverable.md)（现由 [ADR-0023](../adr/0023-nondestructive-migration-and-recoverable-long-running-execution.md) 取代）：长任务应可观测、取消与恢复；
+   - [ADR-0015](../adr/superseded/0015-snapshot-external-scientific-references.md)（现由 [ADR-0022](../adr/0022-external-reference-snapshots-and-pics-provenance.md) 取代）：外部参考必须记录来源、查询、时间和确认快照。
 
 ### 4.2 进入生产 Agent 前的缺口（代码/文档判断）
 

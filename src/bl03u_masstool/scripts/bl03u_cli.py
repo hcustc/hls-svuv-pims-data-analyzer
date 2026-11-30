@@ -1,12 +1,13 @@
+# Standalone invocation adds src to sys.path before importing the package.
+# ruff: noqa: E402
 from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
 import re
 import sys
+from pathlib import Path
 from typing import Any
-
 
 SRC_ROOT = Path(__file__).resolve().parents[2]
 if str(SRC_ROOT) not in sys.path:
@@ -21,6 +22,7 @@ from bl03u_masstool.core.analysis_artifacts import (
 from bl03u_masstool.core.config import (
     load_calibration_config,
     load_peak_detection_config,
+    normalize_peak_algorithm,
     writable_project_path,
 )
 from bl03u_masstool.core.isotope import (
@@ -94,8 +96,13 @@ def _write_json(path: str | Path, payload: Any) -> Path:
     return output
 
 
-def _peak_kwargs() -> dict[str, Any]:
-    return load_peak_detection_config().to_peak_kwargs()
+def _peak_kwargs(args: argparse.Namespace) -> dict[str, Any]:
+    kwargs = load_peak_detection_config().to_peak_kwargs()
+    for key in ("tof_min_snr", "detection_min_idx"):
+        value = getattr(args, key, None)
+        if value is not None:
+            kwargs[key] = value
+    return kwargs
 
 
 def cmd_pie(args: argparse.Namespace) -> int:
@@ -111,6 +118,7 @@ def cmd_pie(args: argparse.Namespace) -> int:
         "sum_counts" if args.integration_method == "gaussian" and args.no_gaussian
         else args.integration_method
     )
+    peak_settings = _peak_kwargs(args)
     df = analyze_pie_folder(
         args.folder,
         calibration=load_calibration_config(),
@@ -125,7 +133,7 @@ def cmd_pie(args: argparse.Namespace) -> int:
         light_source=light_source,
         target_mz_values=_parse_mz_values(args.target_mz),
         replicate_mode=args.replicate_mode,
-        **_peak_kwargs(),
+        **peak_settings,
     )
     output = _resolve_output(args.output)
     df.to_csv(output, index=False)
@@ -151,6 +159,7 @@ def cmd_pie(args: argparse.Namespace) -> int:
             analysis_type="pie",
             input_path=args.folder,
             parameters={
+                "peak_detection": peak_settings,
                 "recursive": not args.no_recursive,
                 "energy_decimals": args.energy_decimals,
                 "integration_method": effective_method,
@@ -196,6 +205,7 @@ def cmd_temperature(args: argparse.Namespace) -> int:
         "sum_counts" if args.integration_method == "gaussian" and args.no_gaussian
         else args.integration_method
     )
+    peak_settings = _peak_kwargs(args)
     df = analyze_temperature_folder(
         args.folder,
         calibration=load_calibration_config(),
@@ -209,7 +219,7 @@ def cmd_temperature(args: argparse.Namespace) -> int:
         mass_discrimination=mass_discrimination,
         light_source=light_source,
         replicate_mode=args.replicate_mode,
-        **_peak_kwargs(),
+        **peak_settings,
     )
     output = _resolve_output(args.output)
     df.to_csv(output, index=False)
@@ -223,6 +233,7 @@ def cmd_temperature(args: argparse.Namespace) -> int:
             analysis_type="temperature",
             input_path=args.folder,
             parameters={
+                "peak_detection": peak_settings,
                 "reference_mode": args.reference_mode,
                 "integration_method": effective_method,
                 "manual_peak_path": args.manual_peak_path,
@@ -279,6 +290,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     pie = subparsers.add_parser("pie", help="Generate PIE curves from an energy scan folder")
     pie.add_argument("folder")
+    pie.add_argument("--algorithm", type=normalize_peak_algorithm, help=argparse.SUPPRESS)
+    pie.add_argument("--tof-min-snr", type=float, help="Minimum matched-filter SNR")
+    pie.add_argument("--detection-min-idx", type=int, help="First array index to search")
     pie.add_argument("-o", "--output", default="output/exports/pie_analysis.csv")
     pie.add_argument("--curves-json")
     pie.add_argument("--manual-peak-path")
@@ -300,6 +314,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     temperature = subparsers.add_parser("temperature", help="Analyze a temperature scan folder")
     temperature.add_argument("folder")
+    temperature.add_argument("--algorithm", type=normalize_peak_algorithm, help=argparse.SUPPRESS)
+    temperature.add_argument("--tof-min-snr", type=float, help="Minimum matched-filter SNR")
+    temperature.add_argument("--detection-min-idx", type=int, help="First array index to search")
     temperature.add_argument("-o", "--output", default="output/exports/temperature_analysis.csv")
     temperature.add_argument("--curves-json")
     temperature.add_argument("--manual-peak-path")
