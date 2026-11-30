@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from math import log
 
@@ -185,6 +186,7 @@ def detect_peaks_joint(
     end_idx=None,
     count_variance=None,
     sum_count_variance=None,
+    check_cancelled: Callable[[], None] | None = None,
 ) -> JointResult:
     """Detect persistent and transient ions on a common, unit-spaced TOF grid.
 
@@ -193,7 +195,8 @@ def detect_peaks_joint(
     localized evidence. Sum-only peaks need no single-row threshold crossing.
     Intensities are always in summed detector units, including row-only peaks.
     Independent row variances add. Supply the summed variance explicitly when
-    rows share a blank acquisition.
+    rows share a blank acquisition. An optional cancellation callback may raise
+    between row fits and peak tracks to stop without returning partial peaks.
     """
     if calibration is None:
         calibration = Calibration()
@@ -217,6 +220,8 @@ def detect_peaks_joint(
     members = []
     drift = []
     for row, trace in enumerate(matrix):
+        if check_cancelled is not None:
+            check_cancelled()
         candidates = (
             total
             if n == 1
@@ -233,7 +238,11 @@ def detect_peaks_joint(
     refined_rows = {}
     peaks = []
     evidence = []
+    if check_cancelled is not None:
+        check_cancelled()
     for track in sorted(_tracks(total, members, matrix.shape[1], model, drift), key=lambda t: t.anchor.peak.index):
+        if check_cancelled is not None:
+            check_cancelled()
         peak = track.anchor.peak
         by_strength = sorted(track.members.items(), key=lambda pair: -pair[1].snr)
         conditional = None

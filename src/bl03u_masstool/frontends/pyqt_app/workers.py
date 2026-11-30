@@ -1,11 +1,10 @@
 from __future__ import annotations
 
-from collections.abc import Callable
 import logging
+from collections.abc import Callable
 from typing import Any
 
 from PyQt6 import QtCore
-
 
 logger = logging.getLogger(__name__)
 
@@ -34,9 +33,13 @@ class WorkerThread(QtCore.QThread):
 
     def report_progress(self, value: int, message: str = "") -> None:
         """Thread-safe callback for tasks that can expose coarse real progress."""
+        self.check_cancelled()
+        self.progress.emit(max(0, min(100, int(value))), str(message))
+
+    def check_cancelled(self) -> None:
+        """Allow long computations to stop between units of work without emitting progress."""
         if self.isInterruptionRequested():
             raise InterruptedError("Background task cancellation requested")
-        self.progress.emit(max(0, min(100, int(value))), str(message))
 
     def cancel(self) -> None:
         """Request cooperative cancellation without destroying a running QThread."""

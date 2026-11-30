@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from threading import Event
 
 import numpy as np
 import pandas as pd
@@ -14,12 +15,13 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 pytest.importorskip("PyQt6")
 try:
-    from PyQt6 import QtCore, QtGui, QtWidgets
+    from PyQt6 import QtCore, QtGui, QtTest, QtWidgets
 except ImportError as e:
     pytest.skip(f"PyQt6 display libraries not available: {e}", allow_module_level=True)
 
 pytestmark = pytest.mark.gui
 
+from bl03u_masstool.core.config import PeakDetectionConfig
 from bl03u_masstool.core.peak_range_assessment import (
     PeakRangeAssessment,
     PeakRangeFitStatus,
@@ -41,6 +43,7 @@ from bl03u_masstool.core.project_settings import (
 )
 from bl03u_masstool.frontends.pyqt_app.common.widgets import AnalysisEmptyState
 from bl03u_masstool.frontends.pyqt_app.normalization.widget import FunctionDefaultsWidget
+from bl03u_masstool.frontends.pyqt_app.spectrum import peak_search
 from bl03u_masstool.frontends.pyqt_app.spectrum.workbench import MainWindow
 from bl03u_masstool.frontends.pyqt_app.temporary_analysis_settings import (
     ANALYSIS_PARAMETER_FIELDS,
@@ -48,6 +51,7 @@ from bl03u_masstool.frontends.pyqt_app.temporary_analysis_settings import (
     TemporaryAnalysisSettingsDialog,
     TemporarySharedParametersDialog,
 )
+from bl03u_masstool.frontends.pyqt_app.workers import WorkerThread
 
 
 def _wait_for_project_materialization(qapp, window: MainWindow, timeout_ms: int = 5000) -> None:
@@ -3727,6 +3731,14 @@ def test_project_calibration_apply_refreshes_loaded_custom_spectrum(qapp, tmp_pa
         window.deleteLater()
 
 
+def _finish_peak_search(qapp, window):
+    """Join the worker, then deliver its queued result and finished signals."""
+    worker = window._peak_search_worker
+    assert worker is not None and worker.wait(5000)
+    qapp.processEvents()
+    assert window._peak_search_worker is None
+
+
 def test_loaded_spectrum_axis_updates_after_second_project_calibration_edit(qapp, tmp_path, monkeypatch):
     """Regression: the displayed m/z axis follows each project calibration edit."""
     project_dir = tmp_path / "Calibration_Reproject_Test"
@@ -3767,6 +3779,7 @@ def test_loaded_spectrum_axis_updates_after_second_project_calibration_edit(qapp
         window.setup_plots(tof, intensity)
 
         window.auto_find_peaks()
+        _finish_peak_search(qapp, window)
         assert window.peakData.rowCount() == 1
         assert float(window.peakData.item(0, 1).text()) == pytest.approx(peak_time, abs=0.02)
         assert float(window.peakData.item(0, 2).text()) == pytest.approx(peak_time, abs=0.02)
@@ -3786,6 +3799,7 @@ def test_loaded_spectrum_axis_updates_after_second_project_calibration_edit(qapp
         assert window.current_plot_axis_x[peak_index] == pytest.approx(expected_mz)
 
         window.auto_find_peaks()
+        _finish_peak_search(qapp, window)
         assert window.peakData.rowCount() == 1
         assert float(window.peakData.item(0, 1).text()) == pytest.approx(peak_time, abs=0.02)
         assert float(window.peakData.item(0, 2).text()) == pytest.approx(expected_mz, abs=0.02)
@@ -3795,8 +3809,6 @@ def test_loaded_spectrum_axis_updates_after_second_project_calibration_edit(qapp
 
 
 def test_project_page_edits_apply_only_after_unified_save(qapp, tmp_path, monkeypatch):
-    import bl03u_masstool.frontends.pyqt_app.spectrum.workbench as workbench_module
-
     project_dir = tmp_path / "Project_Live_Sync"
     project_dir.mkdir(parents=True)
 
@@ -3819,7 +3831,7 @@ def test_project_page_edits_apply_only_after_unified_save(qapp, tmp_path, monkey
         calls.append(kwargs)
         return []
 
-    monkeypatch.setattr(workbench_module, "detect_peaks_by_algorithm", fake_detect_peaks_by_algorithm)
+    monkeypatch.setattr(peak_search, "detect_peaks_by_algorithm", fake_detect_peaks_by_algorithm)
 
     window = MainWindow()
     try:
@@ -3874,6 +3886,7 @@ def test_project_page_edits_apply_only_after_unified_save(qapp, tmp_path, monkey
         window.current_time_offset = float(tof[0])
         window.setup_plots(tof, intensity)
         window.auto_find_peaks()
+        _finish_peak_search(qapp, window)
         assert calls
         assert calls[-1]["algorithm"] == "tof_physics"
         assert calls[-1]["detection_min_idx"] == 2222
@@ -3883,40 +3896,147 @@ def test_project_page_edits_apply_only_after_unified_save(qapp, tmp_path, monkey
         window.deleteLater()
 
 
-def test_joint_detection_follows_plotted_folder_after_switching_tabs(qapp, tmp_path, monkeypatch):
-    from bl03u_masstool.core.config import PeakDetectionConfig
-    from bl03u_masstool.frontends.pyqt_app.spectrum import workbench
-
+@pytest.fixture
+def plotted_scan_folder(qapp, tmp_path, monkeypatch):
     bins = np.arange(512)
     rows = [40 * np.exp(-0.5 * ((bins - center) / 3.0) ** 2) for center in (150, 325)]
     for i, row in enumerate(rows):
-        (tmp_path / f"scan{i}.txt").write_text("\n".join(["header"] * 10 + [str(y) for y in row]))
+        (tmp_path / f"scan{i}.txt").write_text("\n".join(["header"] * 10 + [str(y) for y in row]), encoding="utf-8")
 
-    calls = []
-    detect_joint = workbench.detect_peaks_joint
-
-    def record_matrix(matrix, **kwargs):
-        calls.append(matrix.copy())
-        return detect_joint(matrix, **kwargs)
-
-    monkeypatch.setattr(workbench, "detect_peaks_joint", record_matrix)
-    monkeypatch.setattr(QtWidgets.QMessageBox, "warning", lambda _w, _t, message: pytest.fail(message))
+    warnings = []
+    monkeypatch.setattr(QtWidgets.QMessageBox, "warning", lambda _w, _t, message: warnings.append(message))
     window = MainWindow()
     try:
         window.folder_path.setText(str(tmp_path))
+        window.tabWidget.setCurrentIndex(1)
         window.plot_graph_sum()
-        window.tabWidget.setCurrentIndex(0)
-        config = PeakDetectionConfig(detection_min_idx=0)
-        peaks = window.detect_peaks_for_config(window.current_plot_y, config)
-        np.testing.assert_allclose(calls[0], rows)
-        assert [peak.index for peak in peaks] == [150, 325]
-        assert window._current_spectrum_source_manifest()["mode"] == "sum"
-
-        window.setup_plots(bins, rows[0])
-        assert len(window.detect_peaks_for_config(rows[0], config)) == 1
-        assert len(calls) == 1
+        monkeypatch.setattr(window, "current_peak_detection_config", lambda: PeakDetectionConfig(detection_min_idx=0))
+        window._load_peak_records_into_table([{"label": "original", "peak_index": 10, "mz": 10}])
+        yield window, rows
     finally:
+        window.cancel_auto_find_peaks()
+        for worker in window.findChildren(WorkerThread):
+            assert worker.wait(5000)
         window.deleteLater()
+    assert not warnings
+
+
+def test_joint_detection_follows_plotted_folder_after_switching_tabs(qapp, plotted_scan_folder, monkeypatch):
+    window, rows = plotted_scan_folder
+    calls = []
+    matrices = []
+
+    def record_thread(function):
+        def wrapped(*args, **kwargs):
+            calls.append((function.__name__, QtCore.QThread.currentThread() == qapp.thread()))
+            if function.__name__ == "detect_peaks_joint":
+                matrices.append(args[0])
+            return function(*args, **kwargs)
+
+        return wrapped
+
+    for name in ("read_bl03u_txt", "aligned_spectrum_matrix", "detect_peaks_joint"):
+        monkeypatch.setattr(peak_search, name, record_thread(getattr(peak_search, name)))
+    monkeypatch.setattr(window, "display_peaks", record_thread(window.display_peaks))
+    window.tabWidget.setCurrentIndex(0)
+    window.pushButton_4.click()
+    window.checkBox_show_gaussian.setChecked(True)
+    _finish_peak_search(qapp, window)
+
+    np.testing.assert_allclose(matrices[0], rows)
+    assert calls == [
+        ("read_bl03u_txt", False), ("read_bl03u_txt", False),
+        ("aligned_spectrum_matrix", False), ("detect_peaks_joint", False), ("display_peaks", True),
+    ]
+    # The BL03U time axis starts at 1.
+    assert [float(window.peakData.item(i, 1).text()) for i in range(window.peakData.rowCount())] == pytest.approx([151, 326])
+    assert window._current_spectrum_source_manifest()["mode"] == "sum"
+    window.setup_plots(np.arange(512), rows[0])
+    assert len(window.detect_peaks_for_config(rows[0], window.current_peak_detection_config())) == 1
+
+
+@pytest.mark.parametrize("replacement", ["new_file", "new_request"])
+def test_queued_peak_result_is_discarded(qapp, plotted_scan_folder, monkeypatch, tmp_path, replacement):
+    window, _ = plotted_scan_folder
+    applied = []
+    display = window.display_peaks
+
+    def record(peaks):
+        applied.append(peaks)
+        display(peaks)
+
+    monkeypatch.setattr(window, "display_peaks", record)
+    window.auto_find_peaks()
+    # The old worker has emitted a valid result, but Qt has not delivered it.
+    assert window._peak_search_worker.wait(5000)
+    if replacement == "new_file":
+        window.lineEdit.setText(str(tmp_path / "scan0.txt"))
+        window.plot_graph()
+        qapp.processEvents()
+        assert not applied
+        assert window.peakData.item(0, 0).text() == "original"
+    else:
+        monkeypatch.setattr(window, "current_peak_detection_config", lambda: PeakDetectionConfig(detection_min_idx=500))
+        window.auto_find_peaks()
+        _finish_peak_search(qapp, window)
+        assert applied == [[]]
+        assert window.peakData.rowCount() == 0
+
+
+@pytest.mark.parametrize("stage", ["file_read", "joint_fit", "window_close"])
+def test_cancelling_active_joint_search(qapp, plotted_scan_folder, monkeypatch, stage):
+    from bl03u_masstool.core import joint_peak_detection
+
+    window, _ = plotted_scan_folder
+    entered, release = Event(), Event()
+    calls = []
+    # Blocking the first read or summed fit leaves more files/rows to process.
+    if stage == "file_read":
+        module, name = peak_search, "read_bl03u_txt"
+    else:
+        module, name = joint_peak_detection, "profile_candidates"
+    original = getattr(module, name)
+
+    def hold(*args, **kwargs):
+        calls.append(name)
+        entered.set()
+        assert release.wait(5)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(module, name, hold)
+    if stage == "window_close":
+        window.show()
+        visibility = QtTest.QSignalSpy(window.windowHandle().visibleChanged)
+    window.auto_find_peaks()
+    worker = window._peak_search_worker
+    try:
+        assert entered.wait(5)
+        qapp.processEvents()
+        assert not window._cancel_peak_search_button.isHidden()
+        assert ("正在读取累计谱" if stage == "file_read" else "正在联合寻峰") in window.statusbar.currentMessage()
+        if stage == "window_close":
+            assert not window.close()
+            assert window._close_waiting_for_workers
+        else:
+            window._cancel_peak_search_button.click()
+        assert worker.isInterruptionRequested()
+    finally:
+        release.set()
+        assert worker.wait(5000)
+    qapp.processEvents()
+    if worker in window.findChildren(WorkerThread):
+        QtCore.QCoreApplication.sendPostedEvents(worker, QtCore.QEvent.Type.DeferredDelete)
+    assert not window.findChildren(WorkerThread)
+    assert calls == [name]
+    assert window._cancel_peak_search_button.isHidden()
+    assert window.peakData.rowCount() == 1
+    assert window.peakData.item(0, 0).text() == "original"
+    assert not window._peak_table_dirty
+    if stage == "window_close":
+        if window.isVisible():
+            assert visibility.wait(5000)
+        assert not window.isVisible()
+        assert not window._close_waiting_for_workers
 
 
 def test_workbench_peak_detection_preset_is_temporary(qapp, tmp_path):
@@ -4523,8 +4643,6 @@ def test_peak_save_change_summary_reports_table_diff(tmp_path):
 
 
 def test_workbench_auto_find_does_not_overwrite_project_peak_file(qapp, tmp_path, monkeypatch):
-    import bl03u_masstool.frontends.pyqt_app.spectrum.workbench as workbench_module
-
     project_dir = tmp_path / "Project_Auto_Does_Not_Overwrite"
     manual_peak_file = project_dir / "analysis" / "spectrum" / "manual_peaks" / "manual_peak_ranges.csv"
     manual_peak_file.parent.mkdir(parents=True)
@@ -4552,7 +4670,7 @@ def test_workbench_auto_find_does_not_overwrite_project_peak_file(qapp, tmp_path
             lambda *args, **kwargs: QtWidgets.QMessageBox.StandardButton.Yes,
         )
         monkeypatch.setattr(
-            workbench_module,
+            peak_search,
             "detect_peaks_by_algorithm",
             lambda *args, **kwargs: [],
         )
@@ -4562,6 +4680,7 @@ def test_workbench_auto_find_does_not_overwrite_project_peak_file(qapp, tmp_path
         window.current_time_offset = 0.0
         window.setup_plots(tof, intensity)
         window.auto_find_peaks()
+        _finish_peak_search(qapp, window)
 
         assert manual_peak_file.read_text(encoding="utf-8") == "label,peak_index,mz,left_bound,right_bound\nOld,10,10,8,12\n"
         saved = load_project_settings(project_dir / "config" / "project.yaml")
