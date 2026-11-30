@@ -1,17 +1,21 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
 import sqlite3
+import time
 import uuid
 from typing import Any, Iterable, Mapping
 
 import numpy as np
 import pandas as pd
 
+from .db_migration import execute_migration_sql
 from .project_settings import ProjectSettings
 
 
@@ -102,43 +106,51 @@ def project_curve_database_path(settings: ProjectSettings) -> Path:
     return project_root(settings) / "analysis" / "curve_data.sqlite"
 
 
-def _connect(path: str | Path) -> sqlite3.Connection:
+@contextmanager
+def _connect(path: str | Path) -> Iterator[sqlite3.Connection]:
     database_path = Path(path)
     database_path.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(database_path)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA foreign_keys = ON")
-    connection.execute("PRAGMA journal_mode = WAL")
-    connection.execute("PRAGMA busy_timeout = 5000")
-    return connection
+    with closing(sqlite3.connect(database_path)) as connection, connection:
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute("PRAGMA busy_timeout = 5000")
+        # SQLite can return BUSY without invoking its busy handler when two
+        # openers both try to upgrade the journal lock on a new database.
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                connection.execute("PRAGMA journal_mode = WAL")
+                break
+            except sqlite3.OperationalError as exc:
+                if exc.sqlite_errorcode != sqlite3.SQLITE_BUSY or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.01)
+        yield connection
 
 
-def _connect_readonly(path: str | Path) -> sqlite3.Connection:
+@contextmanager
+def _connect_readonly(
+    path: str | Path, *, immutable: bool = False
+) -> Iterator[sqlite3.Connection]:
+    """Open a reader that honors live WAL changes unless given a fixed snapshot."""
     database_path = Path(path)
     if not database_path.is_file():
         raise FileNotFoundError(database_path)
-    # ``immutable=1`` guarantees the isolated Demo cannot create -shm/-wal
-    # sidecars.  A live WAL must still be honored for newly written project
-    # batches, so use ordinary read-only mode while that sidecar exists.
-    immutable = "" if database_path.with_name(database_path.name + "-wal").exists() else "&immutable=1"
-    connection = sqlite3.connect(
-        f"file:{database_path.resolve().as_posix()}?mode=ro{immutable}",
-        uri=True,
-    )
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA query_only = ON")
-    connection.execute("PRAGMA busy_timeout = 5000")
-    return connection
+    uri = database_path.resolve().as_uri() + "?mode=ro"
+    if immutable:
+        uri += "&immutable=1"
+    with closing(sqlite3.connect(uri, uri=True)) as connection, connection:
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA query_only = ON")
+        connection.execute("PRAGMA busy_timeout = 5000")
+        yield connection
 
 
 def _database_user_version(path: Path) -> int:
     if not path.is_file():
         return 0
-    connection = sqlite3.connect(path)
-    try:
+    with _connect_readonly(path) as connection:
         return int(connection.execute("PRAGMA user_version").fetchone()[0])
-    finally:
-        connection.close()
 
 
 def _backup_database_before_migration(path: Path, from_version: int) -> Path:
@@ -152,23 +164,33 @@ def _backup_database_before_migration(path: Path, from_version: int) -> Path:
             f"{path.name}.v{from_version}-backup-{timestamp}-{suffix}.sqlite"
         )
         suffix += 1
-    source = sqlite3.connect(path)
-    destination = sqlite3.connect(backup_path)
-    try:
+    with _connect_readonly(path) as source, closing(sqlite3.connect(backup_path)) as destination:
         source.backup(destination)
-    finally:
-        destination.close()
-        source.close()
     return backup_path
+
+
+def _schema_is_current(version: int) -> bool:
+    if version > SCHEMA_VERSION:
+        raise RuntimeError(
+            f"Curve database schema version {version} is newer than "
+            f"the supported version {SCHEMA_VERSION}"
+        )
+    return version == SCHEMA_VERSION
 
 
 def initialize_curve_database(path: str | Path) -> Path:
     database_path = Path(path)
-    previous_version = _database_user_version(database_path)
-    if database_path.is_file() and 0 < previous_version < SCHEMA_VERSION:
-        _backup_database_before_migration(database_path, previous_version)
+    if _schema_is_current(_database_user_version(database_path)):
+        return database_path
     with _connect(database_path) as connection:
-        connection.executescript(
+        connection.execute("BEGIN IMMEDIATE")
+        previous_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+        if _schema_is_current(previous_version):
+            return database_path
+        if previous_version:
+            _backup_database_before_migration(database_path, previous_version)
+        execute_migration_sql(
+            connection,
             """
             CREATE TABLE IF NOT EXISTS curve_datasets (
                 dataset_id INTEGER PRIMARY KEY,
@@ -334,7 +356,7 @@ def initialize_curve_database(path: str | Path) -> Path:
                 END
             """
         )
-        if previous_version == 3:
+        if 0 < previous_version <= 3:
             legacy_rows = connection.execute(
                 """
                 SELECT dataset_id, metadata_json, stale_reason
@@ -637,140 +659,150 @@ def store_curve_dataset(
                 (dataset_id,),
             )
 
-        for fallback_track, (curve_key, curve) in enumerate(
-            sorted(curves.items(), key=lambda item: float(item[0]))
-        ):
-            rows = curve.get("rows")
-            if not isinstance(rows, pd.DataFrame) or rows.empty:
-                axis_name = "temperature" if curve_type == "temperature" else "energy"
-                values_name = "areas" if curve_type == "temperature" else "intensities"
-                rows = pd.DataFrame(
-                    {
-                        axis_name: list(curve.get(
-                            "temperatures" if curve_type == "temperature" else "energies",
-                            [],
-                        )),
-                        (
-                            "area"
-                            if curve_type == "temperature"
-                            else "normalized_intensity"
-                        ): list(curve.get(values_name, [])),
-                    }
-                )
-            rows = rows.reset_index(drop=True)
-            exact_mz = float(
-                curve.get("mz_exact_mean", curve.get("mz", curve_key))
-            )
-            nominal_mz = int(
-                round(float(curve.get("mz_rounded", exact_mz)))
-            )
-            peak_track_value = curve.get(
-                "temperature_peak_track",
-                curve.get(
-                    "temperature_peak_cluster",
-                    curve.get("peak_track", fallback_track),
-                ),
-            )
-            try:
-                peak_track = int(peak_track_value)
-            except (TypeError, ValueError):
-                peak_track = fallback_track
-            left_bound = _first_finite(rows, ("left_bound",))
-            right_bound = _first_finite(rows, ("right_bound",))
-            channel_cursor = connection.execute(
-                """
-                INSERT INTO mass_channels(
-                    dataset_id, exact_mz, nominal_mz, peak_track,
-                    left_bound, right_bound, species_label
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    dataset_id,
-                    exact_mz,
-                    nominal_mz,
-                    peak_track,
-                    left_bound,
-                    right_bound,
-                    str(curve.get("species", "") or ""),
-                ),
-            )
-            channel_id = int(channel_cursor.lastrowid)
-            axis_column = "temperature" if curve_type == "temperature" else "energy"
-            signal_columns = _signal_columns(rows, curve_type)
-            point_records: list[tuple[Any, ...]] = []
-            for point_order, row in rows.iterrows():
-                axis_value = _finite_float(row.get(axis_column))
-                if axis_value is None:
-                    continue
-                photon_energy = _finite_float(
-                    row.get("photon_energy", row.get("scan_energy"))
-                )
-                signals = {
-                    column: _finite_float(row.get(column))
-                    for column in signal_columns
-                }
-                signals = {
-                    key: value for key, value in signals.items() if value is not None
-                }
-                point_metadata = {
-                    key: _json_value(row.get(key))
-                    for key in (
-                        "integration_method",
-                        "file_count",
-                        "replicate_mode",
-                        "scan_folder",
-                        "curve_class",
-                        "curve_class_label",
-                        "curve_class_reason",
-                        "replicate_grouping",
-                        "replicate_warning",
-                        "reference_source",
-                        "source_folder",
-                        "source_folders",
-                        "source_files",
-                        "source_spectra",
-                        "source_segment",
-                        "acquisition_time_s",
-                        "total_acquisition_time_s",
-                        "acquisition_time_min_s",
-                        "acquisition_time_max_s",
-                        "acquisition_times_s",
-                        "io",
-                        "light_source",
-                        "time_normalized",
-                        "io_normalized",
-                        "shared_scale_factor",
-                        "shared_scale_log_mad",
-                        "shared_scale_overlap_energy_count",
-                        "shared_scale_channel_count",
-                        "shared_scale_observation_count",
-                        "shared_scale_rejected_count",
-                        "segment_scale_qc",
-                        "isotope_qc_status",
-                        "signal_to_noise_method",
-                    )
-                    if key in rows
-                }
-                point_records.append(
-                    (
-                        channel_id,
-                        int(point_order),
-                        axis_value,
-                        photon_energy,
-                        _json_dumps(signals),
-                        _json_dumps(point_metadata),
-                    )
-                )
-            connection.executemany(
-                """
-                INSERT INTO curve_points(
-                    channel_id, point_order, axis_value, photon_energy,
-                    signals_json, metadata_json
-                ) VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                point_records,
-            )
+        _insert_curve_channels(connection, dataset_id, curve_type, curves)
     return dataset_id
+
+
+def _insert_curve_channels(
+    connection: sqlite3.Connection,
+    dataset_id: int,
+    curve_type: str,
+    curves: Mapping[int | float, Mapping[str, Any]],
+) -> None:
+    """Write all channels and points within the dataset owner's transaction."""
+    for fallback_track, (curve_key, curve) in enumerate(
+        sorted(curves.items(), key=lambda item: float(item[0]))
+    ):
+        rows = curve.get("rows")
+        if not isinstance(rows, pd.DataFrame) or rows.empty:
+            axis_name = "temperature" if curve_type == "temperature" else "energy"
+            values_name = "areas" if curve_type == "temperature" else "intensities"
+            rows = pd.DataFrame(
+                {
+                    axis_name: list(curve.get(
+                        "temperatures" if curve_type == "temperature" else "energies",
+                        [],
+                    )),
+                    (
+                        "area"
+                        if curve_type == "temperature"
+                        else "normalized_intensity"
+                    ): list(curve.get(values_name, [])),
+                }
+            )
+        rows = rows.reset_index(drop=True)
+        exact_mz = float(
+            curve.get("mz_exact_mean", curve.get("mz", curve_key))
+        )
+        nominal_mz = int(
+            round(float(curve.get("mz_rounded", exact_mz)))
+        )
+        peak_track_value = curve.get(
+            "temperature_peak_track",
+            curve.get(
+                "temperature_peak_cluster",
+                curve.get("peak_track", fallback_track),
+            ),
+        )
+        try:
+            peak_track = int(peak_track_value)
+        except (TypeError, ValueError):
+            peak_track = fallback_track
+        left_bound = _first_finite(rows, ("left_bound",))
+        right_bound = _first_finite(rows, ("right_bound",))
+        channel_cursor = connection.execute(
+            """
+            INSERT INTO mass_channels(
+                dataset_id, exact_mz, nominal_mz, peak_track,
+                left_bound, right_bound, species_label
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                dataset_id,
+                exact_mz,
+                nominal_mz,
+                peak_track,
+                left_bound,
+                right_bound,
+                str(curve.get("species", "") or ""),
+            ),
+        )
+        channel_id = int(channel_cursor.lastrowid)
+        axis_column = "temperature" if curve_type == "temperature" else "energy"
+        signal_columns = _signal_columns(rows, curve_type)
+        point_records: list[tuple[Any, ...]] = []
+        for point_order, row in rows.iterrows():
+            axis_value = _finite_float(row.get(axis_column))
+            if axis_value is None:
+                continue
+            photon_energy = _finite_float(
+                row.get("photon_energy", row.get("scan_energy"))
+            )
+            signals = {
+                column: _finite_float(row.get(column))
+                for column in signal_columns
+            }
+            signals = {
+                key: value for key, value in signals.items() if value is not None
+            }
+            point_metadata = {
+                key: _json_value(row.get(key))
+                for key in (
+                    "integration_method",
+                    "file_count",
+                    "replicate_mode",
+                    "scan_folder",
+                    "curve_class",
+                    "curve_class_label",
+                    "curve_class_reason",
+                    "replicate_grouping",
+                    "replicate_warning",
+                    "reference_source",
+                    "source_folder",
+                    "source_folders",
+                    "source_files",
+                    "source_spectra",
+                    "source_segment",
+                    "acquisition_time_s",
+                    "total_acquisition_time_s",
+                    "acquisition_time_min_s",
+                    "acquisition_time_max_s",
+                    "acquisition_times_s",
+                    "io",
+                    "light_source",
+                    "time_normalized",
+                    "io_normalized",
+                    "shared_scale_factor",
+                    "shared_scale_log_mad",
+                    "shared_scale_overlap_energy_count",
+                    "shared_scale_channel_count",
+                    "shared_scale_observation_count",
+                    "shared_scale_rejected_count",
+                    "segment_scale_qc",
+                    "isotope_qc_status",
+                    "signal_to_noise_method",
+                )
+                if key in rows
+            }
+            point_records.append(
+                (
+                    channel_id,
+                    int(point_order),
+                    axis_value,
+                    photon_energy,
+                    _json_dumps(signals),
+                    _json_dumps(point_metadata),
+                )
+            )
+        connection.executemany(
+            """
+            INSERT INTO curve_points(
+                channel_id, point_order, axis_value, photon_energy,
+                signals_json, metadata_json
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            point_records,
+        )
 
 
 def store_curve_dataset_version(
@@ -808,6 +840,14 @@ def store_curve_dataset_version(
     initialize_curve_database(path)
     content_hash = _curve_content_hash(curve_type, curves)
     with _connect(path) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        if parent_dataset_id is not None:
+            parent = connection.execute(
+                "SELECT 1 FROM curve_datasets WHERE dataset_id = ?", (int(parent_dataset_id),)
+            ).fetchone()
+            if parent is None:
+                raise ValueError(f"Parent curve dataset {int(parent_dataset_id)} does not exist")
+
         matching_content = connection.execute(
             """
             SELECT dataset_id, content_hash
@@ -822,7 +862,7 @@ def store_curve_dataset_version(
         if matching_content is not None:
             dataset_id = int(matching_content["dataset_id"])
             if make_current:
-                set_current_curve_dataset(path, dataset_id)
+                _set_current_curve_dataset(connection, dataset_id)
             return dataset_id
         prior_versions = connection.execute(
             """
@@ -834,76 +874,43 @@ def store_curve_dataset_version(
             (group, key),
         ).fetchall()
 
-    run_token = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
-    dataset_key = f"{group}:{run_token}:{uuid.uuid4().hex[:10]}"
-    stored_metadata = dict(metadata or {})
-    if prior_versions:
-        stored_metadata["analysis_key_collision"] = {
-            "detected": True,
-            "prior_dataset_ids": [
-                int(row["dataset_id"]) for row in prior_versions
-            ],
-            "prior_content_hashes": [
-                str(row["content_hash"] or "") for row in prior_versions
-            ],
-            "new_content_hash": content_hash,
-        }
-    dataset_id = store_curve_dataset(
-        path,
-        curve_type=curve_type,
-        curves=curves,
-        dataset_key=dataset_key,
-        name=name,
-        source_label=source_label,
-        metadata=stored_metadata,
-    )
-    timestamp = datetime.now(timezone.utc).isoformat()
-    try:
-        with _connect(path) as connection:
-            if parent_dataset_id is not None:
-                parent = connection.execute(
-                    "SELECT dataset_id FROM curve_datasets WHERE dataset_id = ?",
-                    (int(parent_dataset_id),),
-                ).fetchone()
-                if parent is None:
-                    raise ValueError(
-                        f"Parent curve dataset {int(parent_dataset_id)} does not exist"
-                    )
-            if make_current:
-                connection.execute(
-                    """
-                    UPDATE curve_datasets
-                    SET is_current = 0
-                    WHERE dataset_group = ? AND dataset_id != ?
-                    """,
-                    (group, dataset_id),
-                )
+        run_token = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+        dataset_key = f"{group}:{run_token}:{uuid.uuid4().hex[:10]}"
+        stored_metadata = dict(metadata or {})
+        if prior_versions:
+            stored_metadata["analysis_key_collision"] = {
+                "detected": True,
+                "prior_dataset_ids": [
+                    int(row["dataset_id"]) for row in prior_versions
+                ],
+                "prior_content_hashes": [
+                    str(row["content_hash"] or "") for row in prior_versions
+                ],
+                "new_content_hash": content_hash,
+            }
+        timestamp = datetime.now(timezone.utc).isoformat()
+        if make_current:
             connection.execute(
-                """
-                UPDATE curve_datasets
-                SET dataset_group = ?, analysis_key = ?, dataset_role = ?,
-                    parent_dataset_id = ?, validity_status = 'valid',
-                    is_current = ?, stale_reason = '', updated_at = ?
-                WHERE dataset_id = ?
-                """,
-                (
-                    group,
-                    key,
-                    dataset_role,
-                    parent_dataset_id,
-                    int(bool(make_current)),
-                    timestamp,
-                    dataset_id,
-                ),
+                "UPDATE curve_datasets SET is_current = 0 WHERE dataset_group = ? AND is_current = 1",
+                (group,),
             )
-    except Exception:
-        with _connect(path) as cleanup:
-            cleanup.execute(
-                "DELETE FROM curve_datasets WHERE dataset_id = ?",
-                (dataset_id,),
-            )
-        raise
-    return dataset_id
+        cursor = connection.execute(
+            """
+            INSERT INTO curve_datasets(
+                dataset_key, curve_type, name, source_label, content_hash,
+                dataset_group, analysis_key, dataset_role, parent_dataset_id,
+                is_current, metadata_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                dataset_key, curve_type, name, source_label, content_hash,
+                group, key, dataset_role, parent_dataset_id,
+                int(make_current), _json_dumps(stored_metadata), timestamp, timestamp,
+            ),
+        )
+        dataset_id = int(cursor.lastrowid)
+        _insert_curve_channels(connection, dataset_id, curve_type, curves)
+        return dataset_id
 
 
 def list_curve_datasets(
@@ -936,7 +943,7 @@ def list_curve_datasets(
     if conditions:
         query += " WHERE " + " AND ".join(conditions)
     query += " GROUP BY d.dataset_id ORDER BY d.updated_at DESC, d.dataset_id DESC"
-    with _connect(path) as connection:
+    with _connect_readonly(path) as connection:
         rows = connection.execute(query, tuple(parameters_list)).fetchall()
     return [
         CurveDataset(
@@ -1131,36 +1138,41 @@ def get_curve_dataset_state_read_only(
 def set_current_curve_dataset(path: str | Path, dataset_id: int) -> None:
     """Set one valid batch as the current dataset for its dataset group."""
     initialize_curve_database(path)
-    timestamp = datetime.now(timezone.utc).isoformat()
     with _connect(path) as connection:
-        dataset = connection.execute(
-            """
-            SELECT dataset_group, validity_status
-            FROM curve_datasets WHERE dataset_id = ?
-            """,
-            (int(dataset_id),),
-        ).fetchone()
-        if dataset is None:
-            raise ValueError(f"Curve dataset {int(dataset_id)} does not exist")
-        if str(dataset["validity_status"]) != "valid":
-            raise ValueError("Only a valid curve dataset can become current")
-        group = str(dataset["dataset_group"])
-        connection.execute(
-            """
-            UPDATE curve_datasets
-            SET is_current = 0, updated_at = ?
-            WHERE dataset_group = ?
-            """,
-            (timestamp, group),
-        )
-        connection.execute(
-            """
-            UPDATE curve_datasets
-            SET is_current = 1, stale_reason = '', updated_at = ?
-            WHERE dataset_id = ?
-            """,
-            (timestamp, int(dataset_id)),
-        )
+        connection.execute("BEGIN IMMEDIATE")
+        _set_current_curve_dataset(connection, dataset_id)
+
+
+def _set_current_curve_dataset(connection: sqlite3.Connection, dataset_id: int) -> None:
+    timestamp = datetime.now(timezone.utc).isoformat()
+    dataset = connection.execute(
+        """
+        SELECT dataset_group, validity_status
+        FROM curve_datasets WHERE dataset_id = ?
+        """,
+        (int(dataset_id),),
+    ).fetchone()
+    if dataset is None:
+        raise ValueError(f"Curve dataset {int(dataset_id)} does not exist")
+    if str(dataset["validity_status"]) != "valid":
+        raise ValueError("Only a valid curve dataset can become current")
+    group = str(dataset["dataset_group"])
+    connection.execute(
+        """
+        UPDATE curve_datasets
+        SET is_current = 0, updated_at = ?
+        WHERE dataset_group = ?
+        """,
+        (timestamp, group),
+    )
+    connection.execute(
+        """
+        UPDATE curve_datasets
+        SET is_current = 1, stale_reason = '', updated_at = ?
+        WHERE dataset_id = ?
+        """,
+        (timestamp, int(dataset_id)),
+    )
 
 
 def set_curve_dataset_validity(
@@ -1667,8 +1679,10 @@ def _load_curve_dataset_from_connection(
 
 def load_curve_dataset(path: str | Path, dataset_id: int) -> pd.DataFrame:
     """Load one dataset as a post-processing friendly wide DataFrame."""
+    if not Path(path).is_file():
+        return pd.DataFrame()
     initialize_curve_database(path)
-    with _connect(path) as connection:
+    with _connect_readonly(path) as connection:
         return _load_curve_dataset_from_connection(connection, dataset_id)
 
 
@@ -1757,6 +1771,9 @@ def list_species_assignments(
     exact_mz: float | None = None,
     tolerance: float = 1e-6,
 ) -> pd.DataFrame:
+    if not Path(path).is_file():
+        return pd.DataFrame()
+    initialize_curve_database(path)
     query = """
         SELECT a.assignment_id, a.assignment_status, a.species_name, a.formula,
                a.species_database_ids, a.ionization_energy, a.coefficient,
@@ -1771,7 +1788,7 @@ def list_species_assignments(
         query += " AND ABS(c.exact_mz - ?) <= ?"
         parameters.extend([float(exact_mz), float(tolerance)])
     query += " ORDER BY c.exact_mz, a.assignment_id"
-    with _connect(path) as connection:
+    with _connect_readonly(path) as connection:
         rows = connection.execute(query, parameters).fetchall()
     records = [dict(row) for row in rows]
     for record in records:
@@ -1836,8 +1853,10 @@ def load_pie_fit_state(
     dataset_id: int,
     channel_id: int,
 ) -> dict[str, Any] | None:
+    if not Path(path).is_file():
+        return None
     initialize_curve_database(path)
-    with _connect(path) as connection:
+    with _connect_readonly(path) as connection:
         row = connection.execute(
             """
             SELECT config_json, result_json, config_hash, fit_status, updated_at
@@ -1862,8 +1881,10 @@ def list_pie_fit_states(
     *,
     dataset_id: int,
 ) -> list[dict[str, Any]]:
+    if not Path(path).is_file():
+        return []
     initialize_curve_database(path)
-    with _connect(path) as connection:
+    with _connect_readonly(path) as connection:
         rows = connection.execute(
             """
             SELECT f.channel_id, c.exact_mz, f.config_json, f.result_json,

@@ -9,6 +9,7 @@ import pandas as pd
 
 from .peak_detection import detect_peaks_by_algorithm
 from .peak_sets import PeakSet, create_peak_set, verify_peak_set
+from .project_lifecycle import project_root
 from .project_settings import ProjectSettings
 from .spectrum_io import list_spectrum_files, sum_spectra
 
@@ -54,7 +55,9 @@ def generate_project_peak_set(
     peak-set record. Activating it in ``ProjectSettings`` remains a UI-thread
     transaction so a failed project-config save cannot start curve analysis.
     """
-    project_dir = Path(project_settings.output_dir).expanduser().resolve()
+    project_dir = project_root(project_settings).resolve()
+    if not str(project_settings.sum_spectrum_folder or "").strip():
+        raise FileNotFoundError("项目尚未登记累计谱目录。")
     source_folder = Path(project_settings.sum_spectrum_folder).expanduser()
     if not source_folder.is_absolute():
         source_folder = project_dir / source_folder

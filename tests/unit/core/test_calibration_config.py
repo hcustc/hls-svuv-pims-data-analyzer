@@ -4,6 +4,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from bl03u_masstool.core import config
 from bl03u_masstool.core.calibration import Calibration, fit_quadratic_calibration
 from bl03u_masstool.core.cwt_peak_detection import CwtPeakDetectionConfig, detect_peaks_cwt
 from bl03u_masstool.core.config import load_calibration_config, load_calibration_points, species_database_path
@@ -95,3 +96,27 @@ def test_species_database_quality_after_cleaning():
     assert missing_ie == []
     assert negative_cross_sections == 0
     assert duplicate_species == []
+
+
+@pytest.mark.parametrize(("save", "value"), [
+    (config.save_calibration_config, Calibration(a=0., b=1., c=0.)),
+    (config.save_calibration_points, [(1., 2.)]),
+    (config.save_peak_detection_config, config.PeakDetectionConfig()),
+])
+def test_partial_config_write_preserves_previous_yaml(tmp_path, monkeypatch, save, value):
+    monkeypatch.setenv("BL03U_USER_DATA_DIR", str(tmp_path))
+    relative = "config/nested/test.yaml"
+    path = save(value, relative)
+    assert path == tmp_path / relative
+    assert config.readable_config_path(relative) == path
+    before = path.read_bytes()
+
+    def fail_dump(data, handle, **kwargs):
+        handle.write("partial")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(config.yaml, "safe_dump", fail_dump)
+    with pytest.raises(OSError, match="disk full"):
+        save(value, relative)
+    assert path.read_bytes() == before
+    assert list(path.parent.iterdir()) == [path]

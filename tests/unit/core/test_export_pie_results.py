@@ -26,7 +26,7 @@ def test_export_pie_results_keeps_missing_ie_blank(tmp_path):
             }
         }
     )
-    output_path = tmp_path / "pie_results.xlsx"
+    output_path = tmp_path / "analysis" / "pie" / "pie_results.xlsx"
 
     result = export_pie_results_to_excel(dialog, output_path)
 

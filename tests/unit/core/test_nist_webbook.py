@@ -1,4 +1,10 @@
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+import os
+import socket
 import sqlite3
+from threading import Event
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -16,6 +22,7 @@ from bl03u_masstool.core.isotope import (
     parse_element_count_ranges,
     parse_formula,
 )
+from bl03u_masstool.core import nist_webbook
 from bl03u_masstool.core.nist_webbook import (
     NistCompoundIonization,
     NistIonizationEnergy,
@@ -340,3 +347,62 @@ def test_select_species_ie_requires_an_unambiguous_species_match():
         fuzzy_local_result,
         species_name="Ethyl",
     ) is None
+
+
+def test_local_queries_close_connections_to_uri_special_paths(tmp_path, monkeypatch):
+    filename = "nist#%.sqlite" if os.name == "nt" else r"nist#?%\spectra.sqlite"
+    path = tmp_path / filename
+    connect = sqlite3.connect
+    with closing(connect(path)) as conn, conn:
+        conn.execute("CREATE TABLE species (id, name, mz, ionization_energy)")
+        conn.execute("INSERT INTO species VALUES (1, 'Benzene', 78, 9.24)")
+
+    opened = []
+
+    def capture(*args, **kwargs):
+        opened.append(connect(*args, **kwargs))
+        return opened[-1]
+
+    monkeypatch.setattr(sqlite3, "connect", capture)
+    single = nist_webbook.lookup_local_ionization_energy("Benzene", db_path=path)
+    assert single.ionization_energy_ev == 9.24
+    assert nist_webbook.lookup_local_ionization_candidates_by_mz(78, db_path=path) == (single,)
+    assert len(opened) == 2
+    for conn in opened:
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            conn.execute("SELECT 1")
+
+
+def test_overlapping_fetches_restore_urllib3_family_even_on_error(monkeypatch):
+    resolver = nist_webbook.urllib3_connection
+    def original():
+        return socket.AF_UNSPEC
+
+    monkeypatch.setattr(resolver, "allowed_gai_family", original)
+    first_started, second_started, finish_second = Event(), Event(), Event()
+
+    def get(session, url, **kwargs):
+        assert resolver.allowed_gai_family() == socket.AF_INET
+        if url == "first":
+            first_started.set()
+            assert second_started.wait(5)
+            return SimpleNamespace(text="ok", url=url, raise_for_status=lambda: None)
+        second_started.set()
+        assert finish_second.wait(5)
+        assert resolver.allowed_gai_family() == socket.AF_INET
+        raise nist_webbook.requests.ConnectionError("disconnected")
+
+    monkeypatch.setattr(nist_webbook.requests.Session, "get", get)
+    client = NistWebBookClient(retries=1)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(client._fetch_html, "first")
+        assert first_started.wait(5)
+        second = pool.submit(client._fetch_html, "second")
+        try:
+            assert first.result(timeout=5) == ("ok", "first")
+            assert resolver.allowed_gai_family() == socket.AF_UNSPEC
+        finally:
+            finish_second.set()
+        with pytest.raises(RuntimeError, match="disconnected"):
+            second.result(timeout=5)
+    assert resolver.allowed_gai_family is original

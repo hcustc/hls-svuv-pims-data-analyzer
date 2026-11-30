@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, asdict
+import os
 from pathlib import Path
+import tempfile
 from typing import Any
 
 import yaml
@@ -74,6 +76,30 @@ def load_yaml(path: str | Path) -> dict[str, Any]:
     return data
 
 
+def write_yaml_atomic(config_path: Path, data: dict[str, Any]) -> Path:
+    """Replace a configuration only after the complete YAML has been flushed."""
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=config_path.parent,
+            prefix=f".{config_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            temp_path = Path(handle.name)
+            yaml.safe_dump(data, handle, allow_unicode=True, sort_keys=False)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, config_path)
+    finally:
+        if temp_path is not None and temp_path.exists():
+            temp_path.unlink()
+    return config_path
+
+
 def load_app_config(path: str | Path = DEFAULT_APP_CONFIG) -> dict[str, Any]:
     return load_yaml(path)
 
@@ -119,7 +145,6 @@ def load_calibration_config(path: str | Path | None = None) -> Calibration:
 def save_calibration_config(calibration: Calibration, path: str | Path | None = None) -> Path:
     app = load_app_config()
     config_path = writable_config_path(path or app.get("config", {}).get("calibration", "config/calibration.yaml"))
-    config_path.parent.mkdir(parents=True, exist_ok=True)
     data = {
         "calibration": {
             "equation": "mz = c + b * tof + a * tof^2",
@@ -130,9 +155,7 @@ def save_calibration_config(calibration: Calibration, path: str | Path | None = 
             },
         }
     }
-    with config_path.open("w", encoding="utf-8") as handle:
-        yaml.safe_dump(data, handle, allow_unicode=True, sort_keys=False)
-    return config_path
+    return write_yaml_atomic(config_path, data)
 
 
 def load_calibration_points(path: str | Path | None = None) -> list[tuple[float, float]]:
@@ -149,16 +172,13 @@ def load_calibration_points(path: str | Path | None = None) -> list[tuple[float,
 def save_calibration_points(points: list[tuple[float, float]], path: str | Path | None = None) -> Path:
     app = load_app_config()
     config_path = writable_config_path(path or app.get("config", {}).get("calibration_points", "config/calibration_points.yaml"))
-    config_path.parent.mkdir(parents=True, exist_ok=True)
     data = {
         "calibration_points": [
             {"tof": float(tof), "mz": float(mz)}
             for tof, mz in points
         ]
     }
-    with config_path.open("w", encoding="utf-8") as handle:
-        yaml.safe_dump(data, handle, allow_unicode=True, sort_keys=False)
-    return config_path
+    return write_yaml_atomic(config_path, data)
 
 
 def load_peak_detection_config(path: str | Path | None = None) -> PeakDetectionConfig:
@@ -202,10 +222,7 @@ def load_peak_detection_config(path: str | Path | None = None) -> PeakDetectionC
 def save_peak_detection_config(config: PeakDetectionConfig, path: str | Path | None = None) -> Path:
     app = load_app_config()
     config_path = writable_config_path(path or app.get("config", {}).get("peak_detection", "config/peak_detection.yaml"))
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    with config_path.open("w", encoding="utf-8") as handle:
-        yaml.safe_dump({"peak_detection": asdict(config)}, handle, allow_unicode=True, sort_keys=False)
-    return config_path
+    return write_yaml_atomic(config_path, {"peak_detection": asdict(config)})
 
 
 def load_peak_integration_config(path: str | Path | None = None) -> list[dict[str, Any]]:

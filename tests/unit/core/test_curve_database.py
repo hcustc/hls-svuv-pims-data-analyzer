@@ -1,4 +1,8 @@
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
+import os
 import sqlite3
+from threading import Barrier
 
 import numpy as np
 import pandas as pd
@@ -559,8 +563,9 @@ def test_dataset_state_read_returns_validity_without_loading_points(tmp_path):
     assert state.is_current is True
 
 
-def test_v3_migration_backs_up_and_marks_untraceable_batch_stale(tmp_path):
-    path = tmp_path / "v3.sqlite"
+@pytest.mark.parametrize("previous_version", [1, 2, 3])
+def test_migration_backs_up_and_marks_untraceable_batch_stale(tmp_path, previous_version):
+    path = tmp_path / "legacy.sqlite"
     store_curve_dataset(
         path,
         curve_type="pie",
@@ -568,21 +573,24 @@ def test_v3_migration_backs_up_and_marks_untraceable_batch_stale(tmp_path):
         dataset_key="pie:project",
         name="PIE",
     )
-    with sqlite3.connect(path) as connection:
-        connection.execute("PRAGMA user_version = 3")
-        connection.execute(
-            "UPDATE curve_datasets SET metadata_json = '{}'"
-        )
+    store_curve_dataset(
+        path, curve_type="pie", curves=_pie_curves(), dataset_key="traceable",
+        name="Traceable", metadata={"analysis_provenance": {"cache_key": "original-inputs"}},
+    )
+    with closing(sqlite3.connect(path)) as connection:
+        connection.execute(f"PRAGMA user_version = {previous_version}")
 
-    datasets = list_curve_datasets(path, curve_type="pie", include_stale=True)
+    datasets = {d.dataset_key: d for d in list_curve_datasets(path, curve_type="pie", include_stale=True)}
 
-    assert datasets[0].validity_status == "stale"
-    assert datasets[0].is_current is False
-    assert "缺少完整分析溯源" in datasets[0].stale_reason
-    backups = list(tmp_path.glob("v3.sqlite.v3-backup-*.sqlite"))
+    assert datasets["traceable"].analysis_key == "original-inputs"
+    assert datasets["traceable"].validity_status == "valid"
+    assert datasets["pie:project"].validity_status == "stale"
+    assert datasets["pie:project"].is_current is False
+    assert "缺少完整分析溯源" in datasets["pie:project"].stale_reason
+    backups = list(tmp_path.glob(f"legacy.sqlite.v{previous_version}-backup-*.sqlite"))
     assert len(backups) == 1
     list_curve_datasets(path, curve_type="pie", include_stale=True)
-    assert list(tmp_path.glob("v3.sqlite.v3-backup-*.sqlite")) == backups
+    assert list(tmp_path.glob(f"legacy.sqlite.v{previous_version}-backup-*.sqlite")) == backups
 
 
 def test_v4_migration_replaces_analysis_only_unique_constraint(tmp_path):
@@ -743,13 +751,13 @@ def test_database_lock_failure_does_not_create_partial_batch(tmp_path, monkeypat
     lock.execute("PRAGMA journal_mode = WAL")
     lock.execute("BEGIN IMMEDIATE")
 
+    connect = curve_database_module._connect
+
+    @contextmanager
     def fast_timeout_connect(database_path):
-        connection = sqlite3.connect(database_path)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA busy_timeout = 50")
-        connection.execute("PRAGMA foreign_keys = ON")
-        connection.execute("PRAGMA journal_mode = WAL")
-        return connection
+        with connect(database_path) as connection:
+            connection.execute("PRAGMA busy_timeout = 50")
+            yield connection
 
     monkeypatch.setattr(
         curve_database_module,
@@ -853,3 +861,123 @@ def test_matching_legacy_curve_provenance_is_backfilled_with_peak_set_id(tmp_pat
     provenance = dataset.metadata["analysis_provenance"]
     assert provenance["active_peak_set_id"] == "peak-new"
     assert provenance["peak_set_origin"] == "imported"
+
+
+def test_empty_curve_reads_do_not_create_a_database_or_open_a_writer(tmp_path, monkeypatch):
+    path = tmp_path / "missing" / "curves.sqlite"
+
+    def read_empty():
+        assert list_curve_datasets(path) == []
+        assert list_species_assignments(path, dataset_id=1).empty
+        assert list_pie_fit_states(path, dataset_id=1) == []
+        assert curve_database_module.load_pie_fit_state(path, dataset_id=1, channel_id=1) is None
+
+    read_empty()
+    assert load_curve_dataset(path, 1).empty
+    assert not path.parent.exists()
+    curve_database_module.initialize_curve_database(path)
+
+    def fail_writer(*args):
+        pytest.fail("current-schema reads opened a writer")
+
+    monkeypatch.setattr(curve_database_module, "_connect", fail_writer)
+    read_empty()
+    with pytest.raises(ValueError, match="does not exist"):
+        load_curve_dataset(path, 1)
+
+
+def test_curve_database_refuses_newer_version_without_changing_it(tmp_path):
+    path = tmp_path / "future.sqlite"
+    future = curve_database_module.SCHEMA_VERSION + 1
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute(f"PRAGMA user_version = {future}")
+    before = path.read_bytes()
+    with pytest.raises(RuntimeError, match="newer"):
+        list_curve_datasets(path)
+    assert path.read_bytes() == before
+
+
+def test_curve_connections_close_and_readonly_immutable_is_opt_in(tmp_path, monkeypatch):
+    name = "curves#%.sqlite" if os.name == "nt" else r"curves#?%\a.sqlite"
+    path = tmp_path / name
+    with curve_database_module._connect(path) as writer:
+        writer.execute("CREATE TABLE sample(value INTEGER)")
+        writer.execute("INSERT INTO sample VALUES (1)")
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        writer.execute("SELECT 1")
+    with pytest.raises(ValueError, match="abort"):
+        with curve_database_module._connect(path) as failed:
+            failed.execute("INSERT INTO sample VALUES (2)")
+            raise ValueError("abort")
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        failed.execute("SELECT 1")
+
+    uris = []
+    connect = sqlite3.connect
+
+    def capture_uri(database, **kwargs):
+        uris.append(database)
+        return connect(database, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", capture_uri)
+    for options in ({}, {"immutable": True}):
+        with curve_database_module._connect_readonly(path, **options) as reader:
+            assert [r[0] for r in reader.execute("SELECT value FROM sample")] == [1]
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            reader.execute("SELECT 1")
+    assert "immutable" not in uris[0]
+    assert "immutable=1" in uris[1]
+
+
+@pytest.mark.parametrize("existing_database", [False, True])
+def test_concurrent_store_of_identical_curve_versions_reuses_one_batch(tmp_path, existing_database):
+    path = tmp_path / "curves.sqlite"
+    if existing_database:
+        curve_database_module.initialize_curve_database(path)
+    start = Barrier(4)
+
+    def store():
+        curves = _pie_curves()
+        start.wait(timeout=10)
+        return store_curve_dataset_version(
+            path, curve_type="pie", curves=curves, dataset_group="pie",
+            analysis_key="same", name="Same result",
+        )
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        jobs = [pool.submit(store) for _ in range(4)]
+        ids = {job.result(timeout=15) for job in jobs}
+    [dataset] = list_curve_datasets(path, include_stale=True)
+    assert ids == {dataset.dataset_id}
+    assert dataset.is_current and dataset.channel_count == 2
+
+
+def test_version_swap_failure_rolls_back_channels_points_and_current(tmp_path):
+    path = tmp_path / "curves.sqlite"
+    kwargs = dict(curve_type="pie", curves=_pie_curves(), dataset_group="pie")
+    original = store_curve_dataset_version(path, analysis_key="a", name="A", **kwargs)
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("""
+            CREATE TRIGGER fail_points BEFORE INSERT ON curve_points
+            WHEN NEW.point_order = 1
+            BEGIN SELECT RAISE(ABORT, 'point write failed'); END
+        """)
+    with pytest.raises(sqlite3.IntegrityError, match="point write failed"):
+        store_curve_dataset_version(path, analysis_key="b", name="B", **kwargs)
+    [dataset] = list_curve_datasets(path, include_stale=True)
+    assert dataset.dataset_id == original and dataset.is_current
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("SELECT count(*) FROM mass_channels").fetchone()[0] == dataset.channel_count
+        assert conn.execute("SELECT count(*) FROM curve_points").fetchone()[0] == dataset.point_count
+
+
+def test_reader_sees_wal_commits_from_a_later_writer(tmp_path):
+    path = tmp_path / "live.sqlite"
+    with curve_database_module._connect(path) as writer:
+        writer.execute("CREATE TABLE samples(value INTEGER)")
+    assert not path.with_name(path.name + "-wal").exists()
+    with curve_database_module._connect_readonly(path) as reader:
+        assert reader.execute("SELECT value FROM samples").fetchall() == []
+        with curve_database_module._connect(path) as writer:
+            writer.execute("INSERT INTO samples VALUES (42)")
+        assert [row[0] for row in reader.execute("SELECT value FROM samples")] == [42]

@@ -82,7 +82,9 @@ def user_path(path: str | Path) -> Path:
 
 
 def writable_path(path: str | Path) -> Path:
-    return user_path(path) if is_frozen() else resource_path(path)
+    if is_frozen() or os.environ.get("BL03U_USER_DATA_DIR"):
+        return user_path(path)
+    return resource_path(path)
 
 
 def runtime_read_path(path: str | Path) -> Path:

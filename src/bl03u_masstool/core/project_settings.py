@@ -5,13 +5,12 @@ from dataclasses import asdict, dataclass, field, replace
 import logging
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
-import tempfile
 from typing import Any
 
 import yaml
 
 from .calibration import Calibration
-from .config import PeakDetectionConfig
+from .config import PeakDetectionConfig, write_yaml_atomic
 from .elements import COMMON_ELEMENTS
 from .normalization import NormalizationSettings, load_normalization_settings
 from .mole_fraction import MoleFractionSettings, load_mole_fraction_settings
@@ -867,15 +866,25 @@ def _portable_relative_parts(value: str) -> tuple[str, ...]:
     return PurePosixPath(value).parts
 
 
+def _expand_portable_home(value: str) -> str:
+    """Expand a home-relative path saved with either platform's separator."""
+    raw = str(value or "").strip()
+    if raw.startswith("~"):
+        expanded = os.path.expanduser(raw.replace("\\", "/"))
+        if not expanded.startswith("~"):
+            return str(Path(expanded))
+    return raw
+
+
 def _resolve_portable_path(
     value: str,
     project_root: Path,
     *,
     stored_project_root: str,
 ) -> str:
-    raw = str(value or "").strip()
-    if not raw:
-        return ""
+    raw = _expand_portable_home(value)
+    if not raw or raw.startswith("~"):
+        return raw
 
     absolute_path = _absolute_pure_path(raw)
     if absolute_path is None:
@@ -924,9 +933,9 @@ def _portable_project_path(
     *,
     runtime_project_root: str = "",
 ) -> str:
-    raw = str(value or "").strip()
-    if not raw:
-        return ""
+    raw = _expand_portable_home(value)
+    if not raw or raw.startswith("~"):
+        return raw
 
     value_absolute = _absolute_pure_path(raw)
     if value_absolute is None:
@@ -1072,7 +1081,6 @@ def save_project_settings(
         if project_root
         else _inferred_project_root(path, config_path)
     )
-    config_path.parent.mkdir(parents=True, exist_ok=True)
     settings = derive_project_compatibility_fields(settings)
     stored_settings = (
         _project_settings_for_storage(settings, effective_root)
@@ -1080,25 +1088,7 @@ def save_project_settings(
         else settings
     )
     nested = _flat_to_nested(stored_settings)
-    temp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=config_path.parent,
-            prefix=f".{config_path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            temp_path = Path(handle.name)
-            yaml.safe_dump(nested, handle, allow_unicode=True, sort_keys=False)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temp_path, config_path)
-    finally:
-        if temp_path is not None and temp_path.exists():
-            temp_path.unlink()
-    return config_path
+    return write_yaml_atomic(config_path, nested)
 
 
 def migrate_from_legacy_configs() -> ProjectSettings:
