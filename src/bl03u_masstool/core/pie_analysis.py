@@ -1,26 +1,34 @@
 from __future__ import annotations
 
-from collections import deque
-from dataclasses import dataclass
-from pathlib import Path
 import logging
 import re
 import sqlite3
+from collections import deque
+from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-from .calibration import Calibration
+from .calibration import DEFAULT_CALIBRATION, Calibration
+from .config import DEFAULT_PEAK_ALGORITHM, PeakDetectionConfig, normalize_peak_algorithm
 from .integration import integrate_peak_with_method, resolve_integration_method
 from .isotope_correction import (
     DEFAULT_ISOTOPE_QC_PAIRS,
     evaluate_isotope_qc_pairs,
 )
+from .joint_peak_detection import detect_peaks_joint
 from .normalization import extract_acquisition_time_s, extract_light_intensity
-from .peak_ranges import load_peak_ranges, peak_ranges_to_peaks
 from .peak_detection import detect_peaks_by_algorithm
-from .spectrum_io import Spectrum, extract_first_number, find_filename_replicate_groups, filename_replicate_key, read_spectrum
-
+from .peak_ranges import load_scan_integration_peaks
+from .spectrum_io import (
+    Spectrum,
+    aligned_spectrum_matrix,
+    extract_first_number,
+    filename_replicate_key,
+    find_filename_replicate_groups,
+    read_spectrum,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -97,7 +105,7 @@ def save_species_database_sqlite(database: list[dict], sqlite_path: str | Path, 
             cross_sections = np.asarray(item["cross_sections"], dtype=float)
             conn.executemany(
                 "INSERT INTO pic_cross_sections (species_id, energy_ev, cross_section) VALUES (?, ?, ?)",
-                [(species_id, float(e), float(c)) for e, c in zip(energies, cross_sections)],
+                [(species_id, float(e), float(c)) for e, c in zip(energies, cross_sections, strict=False)],
             )
         conn.commit()
     return sqlite_path
@@ -514,6 +522,7 @@ def _group_spectra_by_energy(
         def normalized_stack(
             source_items: list[tuple],
             *,
+            min_len: int = min_len,
             by_time: bool,
             by_light: bool,
         ) -> list[np.ndarray]:
@@ -687,6 +696,7 @@ def _group_spectra_by_energy(
             "normalize_by_light": bool(normalize_by_light),
             "_raw_sample_values": raw_stack,
             "_raw_blank_values": raw_blank_stack,
+            "_blank_paths": [item[0].resolve() for item in blank_items],
             "_sample_analysis_denominators": sample_analysis_denominators,
             "_blank_analysis_denominators": blank_analysis_denominators,
             "spectrum": Spectrum(
@@ -733,6 +743,32 @@ def _group_spectra_by_energy(
             ),
         })
     return sorted(groups, key=lambda x: x["energy"])
+
+
+def _raw_detection_variances(groups, length):
+    """Propagate gross Poisson counts through the raw replicate and blank weights."""
+    if not any(group["background_subtracted"] for group in groups):
+        return None, None
+    row_variances = []
+    covariance = np.zeros(length)
+    prior_blank_weights: dict[Path, float] = {}
+    for group in groups:
+        n = group["file_count"]
+        sample_weight = 1.0 if group["replicate_mode"] == "sum" else 1.0 / n
+        # The raw sample spectrum already includes one factor of its weight.
+        variance = sample_weight * np.maximum(group["raw_sample_spectrum"].y[:length], 0)
+        for path, counts in zip(group["_blank_paths"], group["_raw_blank_values"], strict=True):
+            weight = n * sample_weight / group["blank_file_count"]
+            blank = np.maximum(counts[:length], 0)
+            variance += weight**2 * blank
+            # A reused blank is one measurement. Its coefficients add before
+            # squaring in the sum, even if the samples are independent.
+            previous = prior_blank_weights.get(path, 0.0)
+            covariance += 2 * previous * weight * blank
+            prior_blank_weights[path] = previous + weight
+        row_variances.append(variance)
+    rows = np.stack(row_variances)
+    return rows, rows.sum(axis=0) + covariance
 
 
 def _poisson_peak_window_snr(group: dict, peak) -> float:
@@ -847,24 +883,8 @@ def _analyze_pie_sources(
     recursive: bool,
     energy_decimals: int,
     algorithm: str,
-    threshold_end: float,
-    min_intensity: float,
+    tof_min_snr: float,
     detection_min_idx: int,
-    nearby_peak_window: int,
-    duplicate_window: int,
-    weak_tail_early_window: int,
-    weak_tail_late_window: int,
-    weak_tail_ratio: float,
-    gaussian_window_max: int,
-    gaussian_boundary_scale: float,
-    boundary_padding: int,
-    prominence_ratio: float,
-    smoothing_window: int,
-    smoothing_poly_order: int,
-    baseline_window: int,
-    baseline_percentile: float,
-    min_peak_width: int,
-    max_peak_width: int,
     prefer_gaussian: bool,
     integration_method: str | None,
     manual_peak_path: str | Path | None,
@@ -875,16 +895,11 @@ def _analyze_pie_sources(
     light_source: str,
     target_mz_values: list[int] | None,
     replicate_mode: str,
-    vote_threshold: float,
-    min_intensity_for_single_vote: float,
-    mz_tolerance: float,
-    cwt_snr_threshold: float,
-    cwt_wavelet_max_width: int,
-    weak_tail_cutoff_idx: int,
     merge_method: str | None,
     isotope_qc_pairs: list[dict] | None,
 ) -> pd.DataFrame:
     """Shared PIE analysis pipeline for one or many source folders."""
+    normalize_peak_algorithm(algorithm)
     grouped_sources: list[tuple[int, Path, list[dict]]] = []
     all_groups: list[dict] = []
     for folder_idx, folder_value in enumerate(folders):
@@ -907,54 +922,44 @@ def _analyze_pie_sources(
 
     reference_group = max(all_groups, key=lambda group: group["energy"])
     if manual_peak_path:
-        reference_peaks = peak_ranges_to_peaks(
-            load_peak_ranges(manual_peak_path, calibration=calibration)
+        reference_peaks = load_scan_integration_peaks(
+            manual_peak_path, calibration, [group["raw_spectrum"] for group in all_groups]
         )
-        reference_source = Path(manual_peak_path).name
+        references = [(peak, reference_group["energy"], Path(manual_peak_path).name) for peak in reference_peaks]
+    elif len(all_groups) > 1:
+        offset, matrix = aligned_spectrum_matrix([group["raw_spectrum"] for group in all_groups])
+        row_variance, sum_variance = _raw_detection_variances(all_groups, matrix.shape[1])
+        joint = detect_peaks_joint(
+            matrix, time_offset=offset, calibration=calibration,
+            peak_config=PeakDetectionConfig(detection_min_idx=detection_min_idx, tof_min_snr=tof_min_snr),
+            count_variance=row_variance, sum_count_variance=sum_variance,
+        )
+        references = [
+            (peak, reference_group["energy"], "joint_sum") if evidence.source_row is None else
+            (peak, all_groups[evidence.source_row]["energy"], "joint_row")
+            for peak, evidence in zip(joint.peaks, joint.evidence, strict=True)
+        ]
     else:
-        # Detection thresholds are defined in detector counts.  Run peak
-        # finding on the unnormalized reference spectrum, then integrate all
-        # provenance layers through the same fixed windows.
+        # Estimate peak geometry on the raw trace so all normalization layers
+        # integrate exactly the same samples.
         reference_spectrum = reference_group["raw_spectrum"]
+        _, variance = _raw_detection_variances(all_groups, len(reference_spectrum.y))
         reference_peaks = detect_peaks_by_algorithm(
             reference_spectrum.y,
             algorithm=algorithm,
+            tof_min_snr=tof_min_snr,
             calibration=calibration,
             start_idx=0,
             end_idx=len(reference_spectrum.y),
+            time_offset=float(reference_spectrum.x[0]) if len(reference_spectrum.x) else 0.0,
             detection_min_idx=detection_min_idx,
-            threshold_end=threshold_end,
-            min_intensity=min_intensity,
-            nearby_peak_window=nearby_peak_window,
-            duplicate_window=duplicate_window,
-            weak_tail_early_window=weak_tail_early_window,
-            weak_tail_late_window=weak_tail_late_window,
-            weak_tail_ratio=weak_tail_ratio,
-            gaussian_window_max=gaussian_window_max,
-            gaussian_boundary_scale=gaussian_boundary_scale,
-            boundary_padding=boundary_padding,
-            prominence_ratio=prominence_ratio,
-            smoothing_window=smoothing_window,
-            smoothing_poly_order=smoothing_poly_order,
-            baseline_window=baseline_window,
-            baseline_percentile=baseline_percentile,
-            min_peak_width=min_peak_width,
-            max_peak_width=max_peak_width,
-            vote_threshold=vote_threshold,
-            min_intensity_for_single_vote=min_intensity_for_single_vote,
-            mz_tolerance=mz_tolerance,
-            cwt_snr_threshold=cwt_snr_threshold,
-            cwt_wavelet_max_width=cwt_wavelet_max_width,
-            weak_tail_cutoff_idx=weak_tail_cutoff_idx,
+            count_variance=variance,
         )
-        reference_source = "auto"
+        references = [(peak, reference_group["energy"], "auto") for peak in reference_peaks]
 
     if target_mz_values:
         target_set = {int(round(value)) for value in target_mz_values}
-        reference_peaks = [
-            peak for peak in reference_peaks
-            if int(round(peak.mz)) in target_set
-        ]
+        references = [ref for ref in references if int(round(ref[0].mz)) in target_set]
 
     if photon_normalize and photon_reference_mode not in {"first", "none"}:
         raise ValueError("photon_reference_mode must be 'first' or 'none'")
@@ -971,7 +976,7 @@ def _analyze_pie_sources(
     rows: list[dict] = []
     for folder_idx, folder, groups in grouped_sources:
         for group in groups:
-            for peak in reference_peaks:
+            for peak, reference_energy, reference_source in references:
                 analysis_area, actual_method = integrate_peak_with_method(
                     group["spectrum"].y,
                     peak,
@@ -985,7 +990,7 @@ def _analyze_pie_sources(
                     integration_method=configured_method,
                 )
 
-                def integrate_optional_spectrum(name: str) -> float:
+                def integrate_optional_spectrum(name: str, group=group, peak=peak) -> float:
                     values = np.asarray(group[name].y, dtype=float)
                     if not np.any(np.isfinite(values)):
                         return float("nan")
@@ -1042,7 +1047,7 @@ def _analyze_pie_sources(
                     "replicate_warning": group.get("replicate_warning", ""),
                     "blank_file_count": group.get("blank_file_count", 0),
                     "background_subtracted": bool(group.get("background_subtracted", False)),
-                    "reference_energy": reference_group["energy"],
+                    "reference_energy": reference_energy,
                     "reference_source": reference_source,
                     "mz": peak.mz,
                     "mz_rounded": int(round(peak.mz)),
@@ -1170,29 +1175,13 @@ def _attach_isotope_qc(
 def analyze_pie_folder(
     folder: str | Path,
     *,
-    calibration: Calibration = Calibration(),
+    calibration: Calibration = DEFAULT_CALIBRATION,
     suffixes: tuple[str, ...] = PIE_SPECTRUM_SUFFIXES,
     recursive: bool = True,
     energy_decimals: int = 1,
-    algorithm: str = "legacy",
-    threshold_end: float = 2,
-    min_intensity: float = 3,
+    algorithm: str = DEFAULT_PEAK_ALGORITHM,
+    tof_min_snr: float = 4.0,
     detection_min_idx: int = 3000,
-    nearby_peak_window: int = 30,
-    duplicate_window: int = 20,
-    weak_tail_early_window: int = 90,
-    weak_tail_late_window: int = 50,
-    weak_tail_ratio: float = 5,
-    gaussian_window_max: int = 30,
-    gaussian_boundary_scale: float = 1.5,
-    boundary_padding: int = 2,
-    prominence_ratio: float = 0.005,
-    smoothing_window: int = 5,
-    smoothing_poly_order: int = 2,
-    baseline_window: int = 301,
-    baseline_percentile: float = 5.0,
-    min_peak_width: int = 1,
-    max_peak_width: int = 80,
     prefer_gaussian: bool = True,
     integration_method: str | None = None,
     manual_peak_path: str | Path | None = None,
@@ -1203,12 +1192,6 @@ def analyze_pie_folder(
     light_source: str = "io",
     target_mz_values: list[int] | None = None,
     replicate_mode: str = "off",
-    vote_threshold: float = 0.667,
-    min_intensity_for_single_vote: float = 5.0,
-    mz_tolerance: float = 0.2,
-    cwt_snr_threshold: float = 0.02,
-    cwt_wavelet_max_width: int = 30,
-    weak_tail_cutoff_idx: int = 15000,
     isotope_qc_pairs: list[dict] | None = None,
 ) -> pd.DataFrame:
     """Generate experimental PIE curves from a folder of energy-resolved spectra."""
@@ -1219,24 +1202,8 @@ def analyze_pie_folder(
         recursive=recursive,
         energy_decimals=energy_decimals,
         algorithm=algorithm,
-        threshold_end=threshold_end,
-        min_intensity=min_intensity,
+        tof_min_snr=tof_min_snr,
         detection_min_idx=detection_min_idx,
-        nearby_peak_window=nearby_peak_window,
-        duplicate_window=duplicate_window,
-        weak_tail_early_window=weak_tail_early_window,
-        weak_tail_late_window=weak_tail_late_window,
-        weak_tail_ratio=weak_tail_ratio,
-        gaussian_window_max=gaussian_window_max,
-        gaussian_boundary_scale=gaussian_boundary_scale,
-        boundary_padding=boundary_padding,
-        prominence_ratio=prominence_ratio,
-        smoothing_window=smoothing_window,
-        smoothing_poly_order=smoothing_poly_order,
-        baseline_window=baseline_window,
-        baseline_percentile=baseline_percentile,
-        min_peak_width=min_peak_width,
-        max_peak_width=max_peak_width,
         prefer_gaussian=prefer_gaussian,
         integration_method=integration_method,
         manual_peak_path=manual_peak_path,
@@ -1247,12 +1214,6 @@ def analyze_pie_folder(
         light_source=light_source,
         target_mz_values=target_mz_values,
         replicate_mode=replicate_mode,
-        vote_threshold=vote_threshold,
-        min_intensity_for_single_vote=min_intensity_for_single_vote,
-        mz_tolerance=mz_tolerance,
-        cwt_snr_threshold=cwt_snr_threshold,
-        cwt_wavelet_max_width=cwt_wavelet_max_width,
-        weak_tail_cutoff_idx=weak_tail_cutoff_idx,
         merge_method=None,
         isotope_qc_pairs=isotope_qc_pairs,
     )
@@ -1631,7 +1592,7 @@ def fit_species_combination_with_curve(
     coefficient_mode = coefficient_mode if coefficient_mode in {"fit", "manual", "locked_fit"} else "fit"
     fittable_species = [
         (species_id, species)
-        for species_id, species in zip(_candidate_ids(species_list), species_list)
+        for species_id, species in zip(_candidate_ids(species_list), species_list, strict=False)
         if has_fittable_pics_curve(species, energies)
     ]
     empty_model = {
@@ -1815,7 +1776,7 @@ def identify_species_for_mz_with_curve(
     if locked_names:
         locked_ids = [
             species_id
-            for species_id, item in zip(_candidate_ids(candidates), candidates)
+            for species_id, item in zip(_candidate_ids(candidates), candidates, strict=False)
             if item.get("species") in locked_names
         ]
         return fit_species_combination_with_curve(
@@ -1960,7 +1921,7 @@ def _pie_peak_identity_series(df: pd.DataFrame) -> pd.Series:
     for nominal_mz, group in df.groupby("mz_rounded", sort=False):
         tracks = _pie_peak_track_series(group)
         identities.loc[group.index] = tracks.map(
-            lambda value: f"{int(nominal_mz)}:track:{int(value)}"
+            lambda value, mz=nominal_mz: f"{int(mz)}:track:{int(value)}"
         )
     return identities
 
@@ -2359,29 +2320,13 @@ def merge_pie_segments(
 def analyze_multiple_pie_folders(
     folders: list[str | Path],
     *,
-    calibration: Calibration = Calibration(),
+    calibration: Calibration = DEFAULT_CALIBRATION,
     suffixes: tuple[str, ...] = PIE_SPECTRUM_SUFFIXES,
     recursive: bool = True,
     energy_decimals: int = 1,
-    algorithm: str = "legacy",
-    threshold_end: float = 2,
-    min_intensity: float = 3,
+    algorithm: str = DEFAULT_PEAK_ALGORITHM,
+    tof_min_snr: float = 4.0,
     detection_min_idx: int = 3000,
-    nearby_peak_window: int = 30,
-    duplicate_window: int = 20,
-    weak_tail_early_window: int = 90,
-    weak_tail_late_window: int = 50,
-    weak_tail_ratio: float = 5,
-    gaussian_window_max: int = 30,
-    gaussian_boundary_scale: float = 1.5,
-    boundary_padding: int = 2,
-    prominence_ratio: float = 0.005,
-    smoothing_window: int = 5,
-    smoothing_poly_order: int = 2,
-    baseline_window: int = 301,
-    baseline_percentile: float = 5.0,
-    min_peak_width: int = 1,
-    max_peak_width: int = 80,
     prefer_gaussian: bool = True,
     integration_method: str | None = None,
     manual_peak_path: str | Path | None = None,
@@ -2392,12 +2337,6 @@ def analyze_multiple_pie_folders(
     light_source: str = "io",
     merge_method: str = "low_energy_dominant",
     replicate_mode: str = "off",
-    vote_threshold: float = 0.667,
-    min_intensity_for_single_vote: float = 5.0,
-    mz_tolerance: float = 0.2,
-    cwt_snr_threshold: float = 0.02,
-    cwt_wavelet_max_width: int = 30,
-    weak_tail_cutoff_idx: int = 15000,
     isotope_qc_pairs: list[dict] | None = None,
 ) -> pd.DataFrame:
     """Analyze multiple PIE folders and merge them with overlap scaling."""
@@ -2408,24 +2347,8 @@ def analyze_multiple_pie_folders(
         recursive=recursive,
         energy_decimals=energy_decimals,
         algorithm=algorithm,
-        threshold_end=threshold_end,
-        min_intensity=min_intensity,
+        tof_min_snr=tof_min_snr,
         detection_min_idx=detection_min_idx,
-        nearby_peak_window=nearby_peak_window,
-        duplicate_window=duplicate_window,
-        weak_tail_early_window=weak_tail_early_window,
-        weak_tail_late_window=weak_tail_late_window,
-        weak_tail_ratio=weak_tail_ratio,
-        gaussian_window_max=gaussian_window_max,
-        gaussian_boundary_scale=gaussian_boundary_scale,
-        boundary_padding=boundary_padding,
-        prominence_ratio=prominence_ratio,
-        smoothing_window=smoothing_window,
-        smoothing_poly_order=smoothing_poly_order,
-        baseline_window=baseline_window,
-        baseline_percentile=baseline_percentile,
-        min_peak_width=min_peak_width,
-        max_peak_width=max_peak_width,
         prefer_gaussian=prefer_gaussian,
         integration_method=integration_method,
         manual_peak_path=manual_peak_path,
@@ -2436,12 +2359,6 @@ def analyze_multiple_pie_folders(
         light_source=light_source,
         target_mz_values=None,
         replicate_mode=replicate_mode,
-        vote_threshold=vote_threshold,
-        min_intensity_for_single_vote=min_intensity_for_single_vote,
-        mz_tolerance=mz_tolerance,
-        cwt_snr_threshold=cwt_snr_threshold,
-        cwt_wavelet_max_width=cwt_wavelet_max_width,
-        weak_tail_cutoff_idx=weak_tail_cutoff_idx,
         merge_method=merge_method,
         isotope_qc_pairs=isotope_qc_pairs,
     )

@@ -4,8 +4,8 @@
 
 ## 代码依据
 
-- `src/bl03u_masstool/core/peak_detection.py`: 传统局部极大值寻峰、prominence 寻峰、高斯拟合与峰边界估计。
-- `src/bl03u_masstool/core/cwt_peak_detection.py`: CWT 连续小波寻峰候选方案。
+- `src/bl03u_masstool/core/tof_peak_detection.py`：单谱峰宽建模、匹配滤波和峰边界估计。
+- `src/bl03u_masstool/core/joint_peak_detection.py`：多谱联合寻峰。
 - `src/bl03u_masstool/core/integration.py`: 峰面积积分、基线扣除、高斯面积计算。
 - `src/bl03u_masstool/core/pie_analysis.py`: PIE 曲线生成、PICS 数据库读取、物种组合最优拟合。
 - `src/bl03u_masstool/core/temperature_scan.py`: 温度扫描曲线生成、光强归一化、Kr 膨胀系数校正。
@@ -32,101 +32,13 @@ beta = argmin ||X beta - m/z||_2
 
 ## 2. 自动寻峰算法
 
-当前主工作台自动寻峰支持三种算法，由 `config/peak_detection.yaml` 中的 `algorithm` 选择：
+单谱检测器 `tof_physics` 根据孤立峰估计峰宽随飞行时间的变化，并根据局部基线和噪声计算匹配滤波信噪比。用户可设置搜索起始点 `detection_min_idx` 和最低信噪比 `tof_min_snr`。旧配置中的算法名会自动迁移。
 
-```text
-prominence  # 默认推荐
-legacy      # 传统局部极大值
-cwt         # 连续小波变换
-```
+多谱联合检测器 `detect_peaks_joint` 同时检查累计谱和各谱中的局部信号，利用峰形和位置一致性确认短暂出现的候选峰。温度或能量扫描共用最终积分区间。
 
-### 2.1 Prominence 寻峰
+## 3. 峰中心与积分区间
 
-实现位于 `src/bl03u_masstool/core/peak_detection.py::detect_peaks_prominence`。流程：
-
-1. 从 `detection_min_idx` 之后开始分析，避免低 TOF 噪声。
-2. 使用 Savitzky-Golay 对强度序列平滑。
-3. 使用 rolling percentile 估计局部基线。
-4. 对平滑谱图扣除基线并截断为非负信号。
-5. 调用 `scipy.signal.find_peaks`，用强度、prominence、峰宽和峰间距筛选候选峰。
-6. 使用 `scipy.signal.peak_widths` 估计初始边界。
-7. 局部高斯拟合成功时，用高斯中心和 FWHM 细化峰位与边界。
-
-核心筛选参数：
-
-```text
-min_intensity
-prominence_ratio
-duplicate_window
-min_peak_width
-max_peak_width
-baseline_window
-baseline_percentile
-```
-
-论文讨论点：该方法比单纯局部极大值更适合存在基线漂移、弱峰和噪声尖刺的质谱数据，因为 prominence 描述的是峰相对局部背景的突起程度，而不是绝对强度。
-
-### 2.2 传统局部极大值寻峰
-
-实现位于 `src/bl03u_masstool/core/peak_detection.py::detect_peaks_in_range`。候选峰满足：
-
-```text
-y[i] > min_intensity
-y[i] >= y[i-1]
-y[i] >= y[i+1]
-```
-
-候选峰按强度排序后，使用 `nearby_peak_window`、`duplicate_window` 和弱拖尾规则去重：
-
-```text
-current_peak * weak_tail_ratio <= previous_peak
-```
-
-峰边界从中心向两侧扩展至低于 `threshold_end`，然后尝试高斯拟合修正中心和窗口。
-
-论文讨论点：这是针对 BL03U 强峰和拖尾特征的经验寻峰方案，保留为可复现实验历史结果的 legacy 模式。
-
-### 2.3 CWT 小波寻峰
-
-实现位于 `src/bl03u_masstool/core/cwt_peak_detection.py::detect_peaks_cwt`。流程：
-
-1. Savitzky-Golay 平滑。
-2. rolling percentile 基线校正。
-3. 使用 PyWavelets 计算连续小波变换，默认 wavelet 为 `mexh`。
-4. 对多尺度 CWT 响应取最大值。
-5. 使用 `find_peaks` 对 CWT 响应做 prominence、宽度和距离筛选。
-6. 使用 `peak_widths` 与高斯拟合估计边界。
-
-关键参数包括：
-
-```text
-wavelet_widths           小波尺度范围，决定对不同峰宽的响应
-wavelet                  小波基，默认 mexh
-prominence_ratio         CWT 响应峰的相对 prominence 阈值
-min_peak_distance        候选峰最小间隔
-min_peak_width/max_peak_width  CWT 响应峰宽筛选范围
-baseline_window_factor   基线估计窗口相对平滑窗口的放大倍数
-```
-
-论文讨论点：CWT 可作为多尺度峰检测方法，用于弱峰、峰宽变化明显或肩峰较多的数据。代价是参数更多、计算更慢。
-
-## 3. 峰边界与高斯拟合
-
-自动峰检测得到候选中心后，软件尝试拟合：
-
-```text
-G(x) = amplitude * exp(-(x - mean)^2 / (2 * std_dev^2)) + baseline
-FWHM = 2 * sqrt(2 * ln(2)) * std_dev
-```
-
-拟合成功时，用：
-
-```text
-left  = mean - gaussian_boundary_scale * FWHM
-right = mean + gaussian_boundary_scale * FWHM
-```
-
-再叠加 `boundary_padding` 得到最终卡峰窗口。拟合失败时保留阈值或 `peak_widths` 给出的窗口。
+检测器在原始强度剖面上拟合亚采样峰位，并使用局部峰宽约束积分范围。峰的两侧可采用不同宽度。相邻峰区间在峰谷处分割，每个采样点最多归属一个峰。手动卡峰和高斯面积积分仍可独立使用。
 
 ## 4. 峰面积积分
 

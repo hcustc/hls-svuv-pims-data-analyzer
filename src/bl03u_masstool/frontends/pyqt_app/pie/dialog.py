@@ -1,33 +1,36 @@
 from __future__ import annotations
 
-from collections.abc import Callable
-from copy import deepcopy
-from dataclasses import asdict
 import hashlib
 import json
 import logging
 import os
 import time
+from collections.abc import Callable
+from copy import deepcopy
+from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
-from typing import Tuple
 
 import numpy as np
 import pandas as pd
 from PyQt6 import QtCore, QtGui, QtWidgets, sip
 
 from bl03u_masstool.core.calibration import Calibration
+from bl03u_masstool.core.config import (
+    resolve_species_database_path,
+    species_database_path,
+)
 from bl03u_masstool.core.curve_database import (
     get_curve_dataset_state_read_only,
-    list_pie_fit_states,
     list_curve_datasets_read_only,
+    list_pie_fit_states,
     mark_curve_datasets_stale,
     project_curve_database_path,
     reactivate_curve_dataset_for_analysis,
     replace_species_assignments,
-    set_curve_dataset_validity,
     save_pie_fit_state,
     set_current_curve_dataset,
+    set_curve_dataset_validity,
     store_curve_dataset_version,
 )
 from bl03u_masstool.core.curve_repository import (
@@ -36,23 +39,21 @@ from bl03u_masstool.core.curve_repository import (
     channel_to_curve,
     validate_repository_round_trip,
 )
-from bl03u_masstool.core.config import (
-    resolve_species_database_path,
-    species_database_path,
-)
+from bl03u_masstool.core.elements import filter_species_by_elements
 from bl03u_masstool.core.nist_webbook import (
     NistWebBookClient,
     default_nist_webbook_client,
     select_species_ionization_energy,
 )
+from bl03u_masstool.core.normalization import NormalizationSettings
 from bl03u_masstool.core.output_paths import ensure_output_dir
 from bl03u_masstool.core.peak_sets import (
     get_peak_set,
     resolve_active_peak_file,
 )
 from bl03u_masstool.core.pie_analysis import (
-    PieSegmentSummary,
     PIE_SPECTRUM_SUFFIXES,
+    PieSegmentSummary,
     analyze_multiple_pie_folders,
     analyze_pie_folder,
     build_pie_curves,
@@ -63,34 +64,14 @@ from bl03u_masstool.core.pie_analysis import (
     inspect_pie_source_segments,
     load_species_database,
 )
-from bl03u_masstool.core.spectrum_io import read_spectrum
 from bl03u_masstool.core.pie_state import PieStateManager, parse_pie_curve_key
-from bl03u_masstool.core.elements import filter_species_by_elements
-from bl03u_masstool.core.normalization import NormalizationSettings
 from bl03u_masstool.core.project_lifecycle import project_root
 from bl03u_masstool.core.project_settings import (
     ProjectSettings,
     ProjectSettingsManager,
     load_factory_project_settings,
 )
-from bl03u_masstool.frontends.pyqt_app.workers import WorkerThread
-from bl03u_masstool.frontends.pyqt_app.project_peak_workflow import (
-    prepare_project_peak_set,
-)
-from bl03u_masstool.frontends.pyqt_app.project_artifacts import record_project_artifact
-from bl03u_masstool.frontends.pyqt_app.temporary_analysis_settings import (
-    ANALYSIS_PARAMETER_FIELDS,
-    TEMPORARY_SHARED_PARAMETER_FIELDS,
-    AnalysisSettingsDialog,
-    build_temporary_settings,
-)
-
-from bl03u_masstool.frontends.pyqt_app.common.widgets import (
-    AnalysisEmptyState,
-    AnalysisProgressState,
-    DataFrameTableMixin,
-    ElidedLabel,
-)
+from bl03u_masstool.core.spectrum_io import read_spectrum
 from bl03u_masstool.frontends.pyqt_app.common.plot_spec import (
     CurveSeries,
     ScientificPlotSpec,
@@ -98,12 +79,28 @@ from bl03u_masstool.frontends.pyqt_app.common.plot_spec import (
     VerticalReference,
 )
 from bl03u_masstool.frontends.pyqt_app.common.static_plot import StaticCurvePlot
+from bl03u_masstool.frontends.pyqt_app.common.widgets import (
+    AnalysisEmptyState,
+    AnalysisProgressState,
+    DataFrameTableMixin,
+    ElidedLabel,
+)
 from bl03u_masstool.frontends.pyqt_app.pie.fitting_control_widget import FittingControlWidget
 from bl03u_masstool.frontends.pyqt_app.pie.result_display_widget import (
     CopyableTableWidget,
     ResultDisplayWidget,
 )
-
+from bl03u_masstool.frontends.pyqt_app.project_artifacts import record_project_artifact
+from bl03u_masstool.frontends.pyqt_app.project_peak_workflow import (
+    prepare_project_peak_set,
+)
+from bl03u_masstool.frontends.pyqt_app.temporary_analysis_settings import (
+    ANALYSIS_PARAMETER_FIELDS,
+    TEMPORARY_SHARED_PARAMETER_FIELDS,
+    AnalysisSettingsDialog,
+    build_temporary_settings,
+)
+from bl03u_masstool.frontends.pyqt_app.workers import WorkerThread
 
 logger = logging.getLogger(__name__)
 PieCurveKey = int | float
@@ -1748,7 +1745,7 @@ class PIESpeciesFitDialog(QtWidgets.QWidget, DataFrameTableMixin):
         r_squared = 1.0 - ss_res / ss_tot if ss_tot > 0 else 0.0
 
         species_results = []
-        for idx, (species, c) in enumerate(zip(selected, coeffs)):
+        for idx, (species, c) in enumerate(zip(selected, coeffs, strict=False)):
             component = design_columns[idx] * c
             ionization_energy = self._species_ie_value(species)
             species_id = int(species.get("id", idx + 1))
@@ -3394,7 +3391,7 @@ class PIESpeciesFitDialog(QtWidgets.QWidget, DataFrameTableMixin):
                 print(f"[WARNING] Failed to save per-m/z configurations: {error}")
                 # Keep dirty flag on failure
             else:
-                print(f"✓ Per-m/z configurations saved")
+                print("✓ Per-m/z configurations saved")
                 # Clear dirty flag on success
                 self.pie_state_dirty = False
 
@@ -3402,7 +3399,7 @@ class PIESpeciesFitDialog(QtWidgets.QWidget, DataFrameTableMixin):
             print(f"[WARNING] Error saving per-m/z configurations: {e}")
             # Keep dirty flag on exception
 
-    def persist_pie_project_state(self) -> Tuple[bool, str | None]:
+    def persist_pie_project_state(self) -> tuple[bool, str | None]:
         """Public interface for PIE project state persistence.
 
         Phase 3 Step 3: Saves complete PIE project state atomically:
@@ -3969,8 +3966,6 @@ class PIESpeciesFitDialog(QtWidgets.QWidget, DataFrameTableMixin):
                 return
             manual_peak_path = str(resolved_peak) if resolved_peak is not None else None
         peak_config = ps.to_peak_detection_config()
-        threshold_end = peak_config.threshold_end
-        min_intensity = peak_config.min_intensity
         settings = ps.to_normalization_settings()
         photon_mode = str(ps.pie_photon_mode)
         settings.pie_photon_mode = photon_mode
@@ -3993,24 +3988,8 @@ class PIESpeciesFitDialog(QtWidgets.QWidget, DataFrameTableMixin):
                 recursive=recursive,
                 energy_decimals=energy_decimals,
                 algorithm=peak_config.algorithm,
-                threshold_end=threshold_end,
-                min_intensity=min_intensity,
+                tof_min_snr=peak_config.tof_min_snr,
                 detection_min_idx=peak_config.detection_min_idx,
-                nearby_peak_window=peak_config.nearby_peak_window,
-                duplicate_window=peak_config.duplicate_window,
-                weak_tail_early_window=peak_config.weak_tail_early_window,
-                weak_tail_late_window=peak_config.weak_tail_late_window,
-                weak_tail_ratio=peak_config.weak_tail_ratio,
-                gaussian_window_max=peak_config.gaussian_window_max,
-                gaussian_boundary_scale=peak_config.gaussian_boundary_scale,
-                boundary_padding=peak_config.boundary_padding,
-                prominence_ratio=peak_config.prominence_ratio,
-                smoothing_window=peak_config.smoothing_window,
-                smoothing_poly_order=peak_config.smoothing_poly_order,
-                baseline_window=peak_config.baseline_window,
-                baseline_percentile=peak_config.baseline_percentile,
-                min_peak_width=peak_config.min_peak_width,
-                max_peak_width=peak_config.max_peak_width,
                 prefer_gaussian=prefer_gaussian,
                 integration_method=integration_method,
                 manual_peak_path=manual_peak_path,
@@ -4021,9 +4000,6 @@ class PIESpeciesFitDialog(QtWidgets.QWidget, DataFrameTableMixin):
                 mass_discrimination=mass_discrimination,
                 light_source=light_source,
                 replicate_mode=str(ps.pie_replicate_mode),
-                vote_threshold=peak_config.vote_threshold,
-                min_intensity_for_single_vote=peak_config.min_intensity_for_single_vote,
-                mz_tolerance=peak_config.mz_tolerance,
                 auto_discover_segments=(
                     len(folders) == 1
                     and (
@@ -4489,11 +4465,11 @@ class PIESpeciesFitDialog(QtWidgets.QWidget, DataFrameTableMixin):
             raw_spectrum_available and not busy
         )
         self.raw_spectrum_qc_action.setToolTip(
-            (
+
                 "在独立质控窗口中检查当前 m/z 各能量点的原始谱、积分窗口和峰顶"
                 if raw_spectrum_available
                 else "当前曲线没有可定位的原始谱；请从 TXT 原始数据重新生成 PIE 曲线"
-            )
+
         )
         self.exhaustive_action.setEnabled(
             has_curves
@@ -4535,24 +4511,8 @@ class PIESpeciesFitDialog(QtWidgets.QWidget, DataFrameTableMixin):
         recursive: bool,
         energy_decimals: int,
         algorithm: str,
-        threshold_end: float,
-        min_intensity: float,
+        tof_min_snr: float = 4.0,
         detection_min_idx: int,
-        nearby_peak_window: int,
-        duplicate_window: int,
-        weak_tail_early_window: int,
-        weak_tail_late_window: int,
-        weak_tail_ratio: float,
-        gaussian_window_max: int,
-        gaussian_boundary_scale: float,
-        boundary_padding: int,
-        prominence_ratio: float,
-        smoothing_window: int,
-        smoothing_poly_order: int,
-        baseline_window: int,
-        baseline_percentile: float,
-        min_peak_width: int,
-        max_peak_width: int,
         prefer_gaussian: bool,
         integration_method: str = "sum_counts",
         manual_peak_path: str | None = None,
@@ -4563,9 +4523,6 @@ class PIESpeciesFitDialog(QtWidgets.QWidget, DataFrameTableMixin):
         mass_discrimination: float = 1.0,
         light_source: str = "io",
         replicate_mode: str = "off",
-        vote_threshold: float = 0.667,
-        min_intensity_for_single_vote: float = 5.0,
-        mz_tolerance: float = 0.2,
         auto_discover_segments: bool = False,
         source_scope: str = "temporary",
         selection_explicit: bool = False,
@@ -4594,24 +4551,8 @@ class PIESpeciesFitDialog(QtWidgets.QWidget, DataFrameTableMixin):
                 recursive=recursive,
                 energy_decimals=energy_decimals,
                 algorithm=algorithm,
-                threshold_end=threshold_end,
-                min_intensity=min_intensity,
+                tof_min_snr=tof_min_snr,
                 detection_min_idx=detection_min_idx,
-                nearby_peak_window=nearby_peak_window,
-                duplicate_window=duplicate_window,
-                weak_tail_early_window=weak_tail_early_window,
-                weak_tail_late_window=weak_tail_late_window,
-                weak_tail_ratio=weak_tail_ratio,
-                gaussian_window_max=gaussian_window_max,
-                gaussian_boundary_scale=gaussian_boundary_scale,
-                boundary_padding=boundary_padding,
-                prominence_ratio=prominence_ratio,
-                smoothing_window=smoothing_window,
-                smoothing_poly_order=smoothing_poly_order,
-                baseline_window=baseline_window,
-                baseline_percentile=baseline_percentile,
-                min_peak_width=min_peak_width,
-                max_peak_width=max_peak_width,
                 prefer_gaussian=prefer_gaussian,
                 integration_method=integration_method,
                 manual_peak_path=manual_peak_path,
@@ -4623,9 +4564,6 @@ class PIESpeciesFitDialog(QtWidgets.QWidget, DataFrameTableMixin):
                 light_source=light_source,
                 merge_method=merge_method,
                 replicate_mode=replicate_mode,
-                vote_threshold=vote_threshold,
-                min_intensity_for_single_vote=min_intensity_for_single_vote,
-                mz_tolerance=mz_tolerance,
             )
         else:
             analysis_df = analyze_pie_folder(
@@ -4634,24 +4572,8 @@ class PIESpeciesFitDialog(QtWidgets.QWidget, DataFrameTableMixin):
                 recursive=recursive,
                 energy_decimals=energy_decimals,
                 algorithm=algorithm,
-                threshold_end=threshold_end,
-                min_intensity=min_intensity,
+                tof_min_snr=tof_min_snr,
                 detection_min_idx=detection_min_idx,
-                nearby_peak_window=nearby_peak_window,
-                duplicate_window=duplicate_window,
-                weak_tail_early_window=weak_tail_early_window,
-                weak_tail_late_window=weak_tail_late_window,
-                weak_tail_ratio=weak_tail_ratio,
-                gaussian_window_max=gaussian_window_max,
-                gaussian_boundary_scale=gaussian_boundary_scale,
-                boundary_padding=boundary_padding,
-                prominence_ratio=prominence_ratio,
-                smoothing_window=smoothing_window,
-                smoothing_poly_order=smoothing_poly_order,
-                baseline_window=baseline_window,
-                baseline_percentile=baseline_percentile,
-                min_peak_width=min_peak_width,
-                max_peak_width=max_peak_width,
                 prefer_gaussian=prefer_gaussian,
                 integration_method=integration_method,
                 manual_peak_path=manual_peak_path,
@@ -4662,9 +4584,6 @@ class PIESpeciesFitDialog(QtWidgets.QWidget, DataFrameTableMixin):
                 mass_discrimination=mass_discrimination,
                 light_source=light_source,
                 replicate_mode=replicate_mode,
-                vote_threshold=vote_threshold,
-                min_intensity_for_single_vote=min_intensity_for_single_vote,
-                mz_tolerance=mz_tolerance,
             )
         if progress_callback is not None:
             progress_callback(86, "峰识别与积分完成，正在整理能量序列…")
@@ -5306,7 +5225,7 @@ class PIESpeciesFitDialog(QtWidgets.QWidget, DataFrameTableMixin):
                 if np.isclose(low, high)
                 else f"{low:.4g}–{high:.4g}"
             )
-            for low, high in zip(acquisition_time_min, acquisition_time_max)
+            for low, high in zip(acquisition_time_min, acquisition_time_max, strict=False)
         ]
         curve_df = pd.DataFrame(
             [
@@ -6046,7 +5965,7 @@ class PIESpeciesFitDialog(QtWidgets.QWidget, DataFrameTableMixin):
         fit_per_mz_hash = self._get_current_per_mz_config_hash(mz)
         fit_global_hash = self.global_solver_config.get("config_hash", "")
 
-        self.set_busy(True, f"拟合中...")
+        self.set_busy(True, "拟合中...")
         try:
             curve = self.curves[mz]
             panel_state = self._get_candidate_panel_state()

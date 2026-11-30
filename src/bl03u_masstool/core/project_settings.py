@@ -1,19 +1,19 @@
 from __future__ import annotations
 
-from copy import deepcopy
-from dataclasses import asdict, dataclass, field, replace
 import logging
 import os
+from copy import deepcopy
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 import yaml
 
 from .calibration import Calibration
-from .config import PeakDetectionConfig, write_yaml_atomic
+from .config import DEFAULT_PEAK_ALGORITHM, PeakDetectionConfig, normalize_peak_algorithm, write_yaml_atomic
 from .elements import COMMON_ELEMENTS
-from .normalization import NormalizationSettings, load_normalization_settings
 from .mole_fraction import MoleFractionSettings, load_mole_fraction_settings
+from .normalization import NormalizationSettings, load_normalization_settings
 from .runtime_paths import default_resource_path
 
 FACTORY_PROJECT_CONFIG = Path("config/project.yaml")
@@ -44,30 +44,8 @@ PROJECT_MODULE_FIELDS: dict[str, frozenset[str]] = {
             "cal_c",
             "calibration_points",
             "peak_algorithm",
+            "tof_min_snr",
             "detection_min_idx",
-            "threshold_end",
-            "min_intensity",
-            "nearby_peak_window",
-            "duplicate_window",
-            "weak_tail_early_window",
-            "weak_tail_late_window",
-            "weak_tail_ratio",
-            "gaussian_window_max",
-            "gaussian_boundary_scale",
-            "boundary_padding",
-            "prominence_ratio",
-            "smoothing_window",
-            "smoothing_poly_order",
-            "baseline_window",
-            "baseline_percentile",
-            "min_peak_width",
-            "max_peak_width",
-            "cwt_snr_threshold",
-            "cwt_wavelet_max_width",
-            "weak_tail_cutoff_idx",
-            "vote_threshold",
-            "min_intensity_for_single_vote",
-            "mz_tolerance",
         }
     ),
     "temperature": frozenset(
@@ -216,31 +194,9 @@ class ProjectSettings:
     selected_elements: list[str] = field(default_factory=lambda: list(COMMON_ELEMENTS))
 
     # === Peak Detection ===
-    peak_algorithm: str = "ensemble"
+    peak_algorithm: str = DEFAULT_PEAK_ALGORITHM
+    tof_min_snr: float = 4.0
     detection_min_idx: int = 3000
-    threshold_end: float = 2.0
-    min_intensity: float = 3.0
-    nearby_peak_window: int = 30
-    duplicate_window: int = 20
-    weak_tail_early_window: int = 90
-    weak_tail_late_window: int = 50
-    weak_tail_ratio: float = 5.0
-    gaussian_window_max: int = 30
-    gaussian_boundary_scale: float = 1.5
-    boundary_padding: int = 2
-    prominence_ratio: float = 0.005
-    smoothing_window: int = 5
-    smoothing_poly_order: int = 2
-    baseline_window: int = 301
-    baseline_percentile: float = 5.0
-    min_peak_width: int = 1
-    max_peak_width: int = 80
-    cwt_snr_threshold: float = 0.02
-    cwt_wavelet_max_width: int = 30
-    weak_tail_cutoff_idx: int = 15000
-    vote_threshold: float = 0.667
-    min_intensity_for_single_vote: float = 5.0
-    mz_tolerance: float = 0.2
 
     # === PIE Defaults ===
     pie_energy_decimals: int = 1
@@ -282,6 +238,9 @@ class ProjectSettings:
     mf_photon_energy: float = 10.0
     mf_kr_data: dict[float, float] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        self.peak_algorithm = normalize_peak_algorithm(self.peak_algorithm)
+
     # === Converters ===
 
     def effective_curve_storage_mode(self) -> str:
@@ -314,30 +273,8 @@ class ProjectSettings:
     def to_peak_detection_config(self) -> PeakDetectionConfig:
         return PeakDetectionConfig(
             algorithm=self.peak_algorithm,
+            tof_min_snr=self.tof_min_snr,
             detection_min_idx=self.detection_min_idx,
-            threshold_end=self.threshold_end,
-            min_intensity=self.min_intensity,
-            nearby_peak_window=self.nearby_peak_window,
-            duplicate_window=self.duplicate_window,
-            weak_tail_early_window=self.weak_tail_early_window,
-            weak_tail_late_window=self.weak_tail_late_window,
-            weak_tail_ratio=self.weak_tail_ratio,
-            gaussian_window_max=self.gaussian_window_max,
-            gaussian_boundary_scale=self.gaussian_boundary_scale,
-            boundary_padding=self.boundary_padding,
-            prominence_ratio=self.prominence_ratio,
-            smoothing_window=self.smoothing_window,
-            smoothing_poly_order=self.smoothing_poly_order,
-            baseline_window=self.baseline_window,
-            baseline_percentile=self.baseline_percentile,
-            min_peak_width=self.min_peak_width,
-            max_peak_width=self.max_peak_width,
-            cwt_snr_threshold=self.cwt_snr_threshold,
-            cwt_wavelet_max_width=self.cwt_wavelet_max_width,
-            weak_tail_cutoff_idx=self.weak_tail_cutoff_idx,
-            vote_threshold=self.vote_threshold,
-            min_intensity_for_single_vote=self.min_intensity_for_single_vote,
-            mz_tolerance=self.mz_tolerance,
         )
 
     def to_normalization_settings(self) -> NormalizationSettings:
@@ -626,76 +563,17 @@ def _nested_to_flat(data: dict) -> dict:
                 "mf_mass_disc_exponent"
             ]
 
-        # Load peak_detection from function_defaults scope
-        peak_det = fd.get("peak_detection", {})
-        if isinstance(peak_det, dict):
-            peak_mappings = {
-                "algorithm": "peak_algorithm",
-                "peak_algorithm": "peak_algorithm",
-                "detection_min_idx": "detection_min_idx",
-                "threshold_end": "threshold_end",
-                "min_intensity": "min_intensity",
-                "nearby_peak_window": "nearby_peak_window",
-                "duplicate_window": "duplicate_window",
-                "weak_tail_early_window": "weak_tail_early_window",
-                "weak_tail_late_window": "weak_tail_late_window",
-                "weak_tail_ratio": "weak_tail_ratio",
-                "gaussian_window_max": "gaussian_window_max",
-                "gaussian_boundary_scale": "gaussian_boundary_scale",
-                "boundary_padding": "boundary_padding",
-                "prominence_ratio": "prominence_ratio",
-                "smoothing_window": "smoothing_window",
-                "smoothing_poly_order": "smoothing_poly_order",
-                "baseline_window": "baseline_window",
-                "baseline_percentile": "baseline_percentile",
-                "min_peak_width": "min_peak_width",
-                "max_peak_width": "max_peak_width",
-                "cwt_snr_threshold": "cwt_snr_threshold",
-                "cwt_wavelet_max_width": "cwt_wavelet_max_width",
-                "weak_tail_cutoff_idx": "weak_tail_cutoff_idx",
-                "vote_threshold": "vote_threshold",
-                "min_intensity_for_single_vote": "min_intensity_for_single_vote",
-                "mz_tolerance": "mz_tolerance",
-            }
-            for yaml_key, field_name in peak_mappings.items():
-                if yaml_key in peak_det:
-                    flat[field_name] = peak_det[yaml_key]
-
-    # Fallback: Load peak_detection from top level if not in function_defaults (backward compat)
-    if "peak_detection" in data and ("function_defaults" not in data):
-        peak_det = data.get("peak_detection", {})
-        if isinstance(peak_det, dict):
-            peak_mappings = {
-                "algorithm": "peak_algorithm",
-                "peak_algorithm": "peak_algorithm",
-                "detection_min_idx": "detection_min_idx",
-                "threshold_end": "threshold_end",
-                "min_intensity": "min_intensity",
-                "nearby_peak_window": "nearby_peak_window",
-                "duplicate_window": "duplicate_window",
-                "weak_tail_early_window": "weak_tail_early_window",
-                "weak_tail_late_window": "weak_tail_late_window",
-                "weak_tail_ratio": "weak_tail_ratio",
-                "gaussian_window_max": "gaussian_window_max",
-                "gaussian_boundary_scale": "gaussian_boundary_scale",
-                "boundary_padding": "boundary_padding",
-                "prominence_ratio": "prominence_ratio",
-                "smoothing_window": "smoothing_window",
-                "smoothing_poly_order": "smoothing_poly_order",
-                "baseline_window": "baseline_window",
-                "baseline_percentile": "baseline_percentile",
-                "min_peak_width": "min_peak_width",
-                "max_peak_width": "max_peak_width",
-                "cwt_snr_threshold": "cwt_snr_threshold",
-                "cwt_wavelet_max_width": "cwt_wavelet_max_width",
-                "weak_tail_cutoff_idx": "weak_tail_cutoff_idx",
-                "vote_threshold": "vote_threshold",
-                "min_intensity_for_single_vote": "min_intensity_for_single_vote",
-                "mz_tolerance": "mz_tolerance",
-            }
-            for yaml_key, field_name in peak_mappings.items():
-                if yaml_key in peak_det and field_name not in flat:
-                    flat[field_name] = peak_det[yaml_key]
+    # Earlier files placed these settings at the document root or in a
+    # top-level peak_detection section. Scoped settings take precedence.
+    scoped = fd.get("peak_detection", {}) if isinstance(fd, dict) else {}
+    for section in (data, data.get("peak_detection", {}), scoped):
+        if not isinstance(section, dict):
+            continue
+        for key in ("detection_min_idx", "tof_min_snr", "peak_algorithm"):
+            if key in section:
+                flat[key] = section[key]
+        if section is not data and "algorithm" in section:
+            flat["peak_algorithm"] = section["algorithm"]
 
     # Older project files stored the only Kr mass under the temperature
     # function defaults.  The common-parameter ``kr_mz`` is now canonical.
@@ -767,31 +645,9 @@ def _flat_to_nested(settings: ProjectSettings) -> dict:
         },
         "function_defaults": {
             "peak_detection": {
-                "algorithm": d["peak_algorithm"],
+                "algorithm": normalize_peak_algorithm(d["peak_algorithm"]),
+                "tof_min_snr": d["tof_min_snr"],
                 "detection_min_idx": d["detection_min_idx"],
-                "threshold_end": d["threshold_end"],
-                "min_intensity": d["min_intensity"],
-                "nearby_peak_window": d["nearby_peak_window"],
-                "duplicate_window": d["duplicate_window"],
-                "weak_tail_early_window": d["weak_tail_early_window"],
-                "weak_tail_late_window": d["weak_tail_late_window"],
-                "weak_tail_ratio": d["weak_tail_ratio"],
-                "gaussian_window_max": d["gaussian_window_max"],
-                "gaussian_boundary_scale": d["gaussian_boundary_scale"],
-                "boundary_padding": d["boundary_padding"],
-                "prominence_ratio": d["prominence_ratio"],
-                "smoothing_window": d["smoothing_window"],
-                "smoothing_poly_order": d["smoothing_poly_order"],
-                "baseline_window": d["baseline_window"],
-                "baseline_percentile": d["baseline_percentile"],
-                "min_peak_width": d["min_peak_width"],
-                "max_peak_width": d["max_peak_width"],
-                "cwt_snr_threshold": d["cwt_snr_threshold"],
-                "cwt_wavelet_max_width": d["cwt_wavelet_max_width"],
-                "weak_tail_cutoff_idx": d["weak_tail_cutoff_idx"],
-                "vote_threshold": d["vote_threshold"],
-                "min_intensity_for_single_vote": d["min_intensity_for_single_vote"],
-                "mz_tolerance": d["mz_tolerance"],
             },
             "pie": {
                 "energy_decimals": d["pie_energy_decimals"],
@@ -1123,24 +979,8 @@ def migrate_from_legacy_configs() -> ProjectSettings:
     try:
         pd = load_peak_detection_config()
         s.peak_algorithm = pd.algorithm
+        s.tof_min_snr = pd.tof_min_snr
         s.detection_min_idx = pd.detection_min_idx
-        s.threshold_end = pd.threshold_end
-        s.min_intensity = pd.min_intensity
-        s.nearby_peak_window = pd.nearby_peak_window
-        s.duplicate_window = pd.duplicate_window
-        s.weak_tail_early_window = pd.weak_tail_early_window
-        s.weak_tail_late_window = pd.weak_tail_late_window
-        s.weak_tail_ratio = pd.weak_tail_ratio
-        s.gaussian_window_max = pd.gaussian_window_max
-        s.gaussian_boundary_scale = pd.gaussian_boundary_scale
-        s.boundary_padding = pd.boundary_padding
-        s.prominence_ratio = pd.prominence_ratio
-        s.smoothing_window = pd.smoothing_window
-        s.smoothing_poly_order = pd.smoothing_poly_order
-        s.baseline_window = pd.baseline_window
-        s.baseline_percentile = pd.baseline_percentile
-        s.min_peak_width = pd.min_peak_width
-        s.max_peak_width = pd.max_peak_width
     except Exception:
         pass
 

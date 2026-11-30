@@ -1,44 +1,16 @@
-import sqlite3
 
 import numpy as np
 import pandas as pd
 import pytest
 
-from bl03u_masstool.core.calibration import Calibration, fit_quadratic_calibration
-from bl03u_masstool.core.cwt_peak_detection import CwtPeakDetectionConfig, detect_peaks_cwt
-from bl03u_masstool.core.config import load_calibration_config, load_calibration_points, species_database_path
+from bl03u_masstool.core.calibration import Calibration
 from bl03u_masstool.core.integration import (
-    integrate_peak,
     integrate_peak_with_method,
     integrate_peaks_with_method,
-    load_peak_config,
-)
-from bl03u_masstool.core.isotope import (
-    calculate_isotope_distribution,
-    formula_monoisotopic_mass,
-    formula_nominal_mass,
-    generate_formula_candidates,
-    parse_element_count_ranges,
-    parse_formula,
-)
-from bl03u_masstool.core.nist_webbook import (
-    NistWebBookClient,
-    infer_nist_search_type,
-    parse_ionization_energy_determinations,
-    parse_ionization_energy_summary,
-    pick_evaluated_ie,
 )
 from bl03u_masstool.core.normalization import extract_light_intensity
-from bl03u_masstool.core import peak_detection as peak_detection_module
-from bl03u_masstool.core.peak_detection import GaussianFit, Peak, detect_peaks_ensemble, detect_peaks_in_range, detect_peaks_prominence
+from bl03u_masstool.core.peak_detection import Peak
 from bl03u_masstool.core.peak_ranges import load_peak_ranges
-from bl03u_masstool.core.pie_analysis import (
-    analyze_pie_folder,
-    build_pie_curves,
-    fit_species_combination_with_curve,
-    load_species_database,
-    save_species_database_sqlite,
-)
 from bl03u_masstool.core.temperature_scan import (
     _select_kr_reference_peak_rows,
     analyze_temperature_folder,
@@ -869,10 +841,7 @@ def test_temperature_scan_maps_kr_expansion_by_energy_and_temperature(tmp_path):
 
 def test_temperature_scan_sum_reference_finds_peaks_across_temperatures(tmp_path):
     def write_spectrum(name: str, temperature: float, peak_index: int):
-        y = [0.0] * 50
-        y[peak_index - 1] = 1.0
-        y[peak_index] = 10.0
-        y[peak_index + 1] = 1.0
+        y = 20 * np.exp(-0.5 * ((np.arange(80) - peak_index) / 2)**2)
         header = [
             "Energy:13.0 eV",
             "IO:10 nA",
@@ -893,8 +862,6 @@ def test_temperature_scan_sum_reference_finds_peaks_across_temperatures(tmp_path
     max_df = analyze_temperature_folder(
         tmp_path,
         calibration=Calibration(a=0, b=1, c=0),
-        threshold_end=0.5,
-        min_intensity=3,
         prefer_gaussian=False,
         reference_mode="max_temperature",
         detection_min_idx=0,
@@ -902,15 +869,14 @@ def test_temperature_scan_sum_reference_finds_peaks_across_temperatures(tmp_path
     sum_df = analyze_temperature_folder(
         tmp_path,
         calibration=Calibration(a=0, b=1, c=0),
-        threshold_end=0.5,
-        min_intensity=3,
         prefer_gaussian=False,
         reference_mode="sum",
         detection_min_idx=0,
     )
 
-    assert set(build_temperature_curves(max_df)) == {45}
-    assert set(build_temperature_curves(sum_df)) == {20, 45}
+    assert set(build_temperature_curves(max_df)) == {46}
+    assert set(build_temperature_curves(sum_df)) == {21, 46}
+    assert set(sum_df.reference_source) == {"joint"}
 
 
 def test_temperature_folder_without_detected_peaks_has_empty_scan_schema(tmp_path):

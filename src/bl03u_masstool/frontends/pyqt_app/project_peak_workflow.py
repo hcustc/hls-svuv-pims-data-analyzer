@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable
 
 from PyQt6 import QtCore, QtWidgets
 
@@ -19,7 +19,6 @@ from bl03u_masstool.core.project_lifecycle import project_root
 from bl03u_masstool.core.project_peak_generation import generate_project_peak_set
 from bl03u_masstool.core.project_settings import ProjectSettings, ProjectSettingsManager
 from bl03u_masstool.frontends.pyqt_app.workers import WorkerThread
-
 
 logger = logging.getLogger(__name__)
 
@@ -85,7 +84,7 @@ def prepare_project_peak_set(
         "项目缺少有效卡峰范围",
         "项目模式的PIE和温度曲线必须使用已保存并校验通过的项目卡峰范围。"
         f"{source_message}\n\n"
-        "是否从项目累计质谱自动生成并保存卡峰范围后继续？",
+        "是否从项目质谱自动生成并保存卡峰范围后继续？多张谱将按 TOF 联合寻峰。",
         QtWidgets.QMessageBox.StandardButton.Yes
         | QtWidgets.QMessageBox.StandardButton.Cancel,
         QtWidgets.QMessageBox.StandardButton.Cancel,

@@ -19,7 +19,6 @@ Requires-Dist: pandas
 Requires-Dist: pydantic
 Requires-Dist: PyQt6
 Requires-Dist: pyqtgraph
-Requires-Dist: PyWavelets
 Requires-Dist: PyYAML
 Requires-Dist: rdkit
 Requires-Dist: requests

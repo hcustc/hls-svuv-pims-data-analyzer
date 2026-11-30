@@ -1,28 +1,27 @@
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
-from functools import lru_cache
-from io import BytesIO
 import logging
-import math
 import os
-from pathlib import Path
 import re
-import sqlite3
 import shutil
+import sqlite3
 import sys
 import tempfile
 import time
 import uuid
-from typing import Any, Dict, List, Optional, Union
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
+from io import BytesIO
+from pathlib import Path
+from typing import Any
 
 import pandas as pd
-from fastapi import FastAPI, Request
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.staticfiles import StaticFiles
 
-from bl03u_masstool.api.jobs import (
+# Route factories and the compatibility API access these module attributes.
+from bl03u_masstool.api.jobs import (  # noqa: F401
     DEFAULT_JOB_TTL_HOURS,
     DEFAULT_MAX_JOBS,
     JOBS,
@@ -32,16 +31,24 @@ from bl03u_masstool.api.jobs import (
     PICS_LIBRARY_TTL_SECONDS,
     PicsLibrary,
     PieJob,
-    cleanup_expired_pics_libraries as _cleanup_expired_pics_libraries,
-    cleanup_jobs as _cleanup_jobs,
-    get_job as _get_job,
-    get_pics_library as _get_pics_library,
-    job_ttl_seconds as _job_ttl_seconds,
-    max_jobs as _max_jobs,
     register_pics_library,
+)
+from bl03u_masstool.api.jobs import cleanup_expired_pics_libraries as _cleanup_expired_pics_libraries  # noqa: F401
+from bl03u_masstool.api.jobs import cleanup_jobs as _cleanup_jobs  # noqa: F401
+from bl03u_masstool.api.jobs import get_job as _get_job  # noqa: F401
+from bl03u_masstool.api.jobs import (
+    get_pics_library as _get_pics_library,
+)
+from bl03u_masstool.api.jobs import job_ttl_seconds as _job_ttl_seconds  # noqa: F401
+from bl03u_masstool.api.jobs import max_jobs as _max_jobs  # noqa: F401
+from bl03u_masstool.api.jobs import (
     update_job as _update_job,
 )
-from bl03u_masstool.api.schemas import IsotopePayload, PieFitPayload, PieStartPayload
+from bl03u_masstool.api.schemas import (  # noqa: F401
+    IsotopePayload,
+    PieFitPayload,
+    PieStartPayload,
+)
 from bl03u_masstool.core.analysis_artifacts import build_analysis_manifest, build_pie_evidence_objects
 from bl03u_masstool.core.config import (
     PROJECT_ROOT,
@@ -49,10 +56,17 @@ from bl03u_masstool.core.config import (
     load_peak_detection_config,
     species_database_path,
 )
-from bl03u_masstool.core.isotope import calculate_isotope_distribution
+from bl03u_masstool.core.isotope import calculate_isotope_distribution  # noqa: F401
 from bl03u_masstool.core.normalization import load_normalization_settings
-from bl03u_masstool.core.peak_detection import detect_peaks_in_range
-from bl03u_masstool.core.pie_analysis import (
+from bl03u_masstool.core.peak_detection import detect_peaks_by_algorithm  # noqa: F401
+from bl03u_masstool.core.pics_import import (  # noqa: F401
+    _clean_column_name,
+    _find_column,
+    _parse_energy_column,
+    write_pics_records,
+)
+from bl03u_masstool.core.pics_import import parse_pics_upload as _parse_pics_upload  # noqa: F401
+from bl03u_masstool.core.pie_analysis import (  # noqa: F401
     SCHEMA_SQL,
     analyze_pie_folder,
     build_pie_curves,
@@ -60,16 +74,11 @@ from bl03u_masstool.core.pie_analysis import (
     identify_species_for_mz_with_curve,
     load_species_database,
 )
-from bl03u_masstool.core.pics_import import (
-    _clean_column_name,
-    _find_column,
-    _parse_energy_column,
-    parse_pics_upload as _parse_pics_upload,
-    write_pics_records,
+from bl03u_masstool.core.spectrum_io import (  # noqa: F401
+    read_bl03u_txt,
+    sum_spectra,
 )
-from bl03u_masstool.core.spectrum_io import read_bl03u_txt, sum_spectra
 from bl03u_masstool.logging_config import configure_logging
-
 
 configure_logging()
 logger = logging.getLogger(__name__)
@@ -104,17 +113,17 @@ class PathAccessError(ValueError):
     """Raised when a user-supplied path escapes configured data roots."""
 
 
-def _json_records(df) -> List[Dict[str, Any]]:
+def _json_records(df) -> list[dict[str, Any]]:
     if df is None or getattr(df, "empty", True):
         return []
     return df.where(df.notna(), None).to_dict(orient="records")
 
 
-def _float_or_none(value) -> Optional[float]:
+def _float_or_none(value) -> float | None:
     return None if value is None else float(value)
 
 
-def _parse_mz_column(value: object) -> Optional[float]:
+def _parse_mz_column(value: object) -> float | None:
     text = str(value).strip().lower()
     direct = _parse_energy_column(text)
     if direct is not None:
@@ -126,7 +135,7 @@ def _parse_mz_column(value: object) -> Optional[float]:
     return float(match.group(0))
 
 
-def _parse_mz_values(value: Optional[str]) -> List[int]:
+def _parse_mz_values(value: str | None) -> list[int]:
     if not value:
         return []
     values = []
@@ -135,12 +144,12 @@ def _parse_mz_values(value: Optional[str]) -> List[int]:
             continue
         try:
             values.append(int(round(float(token))))
-        except ValueError:
-            raise ValueError(f"无法解析目标 m/z: {token}")
+        except ValueError as exc:
+            raise ValueError(f"无法解析目标 m/z: {token}") from exc
     return sorted(set(values))
 
 
-def _resolve_root_path(path: Union[str, Path]) -> Path:
+def _resolve_root_path(path: str | Path) -> Path:
     path = Path(path).expanduser()
     return (path if path.is_absolute() else PROJECT_ROOT / path).resolve(strict=False)
 
@@ -153,7 +162,7 @@ def _path_is_inside(path: Path, root: Path) -> bool:
         return False
 
 
-def _allowed_data_roots() -> List[Path]:
+def _allowed_data_roots() -> list[Path]:
     roots = [_resolve_root_path(PROJECT_ROOT)]
     configured = os.environ.get("BL03U_ALLOWED_DATA_ROOTS", "").strip()
     if configured:
@@ -162,14 +171,14 @@ def _allowed_data_roots() -> List[Path]:
             if token:
                 roots.append(_resolve_root_path(token))
 
-    unique_roots: List[Path] = []
+    unique_roots: list[Path] = []
     for root in roots:
         if root not in unique_roots:
             unique_roots.append(root)
     return unique_roots
 
 
-def _resolve_path(path: Union[str, Path]) -> Path:
+def _resolve_path(path: str | Path) -> Path:
     resolved = _resolve_root_path(path)
     if any(_path_is_inside(resolved, root) for root in _allowed_data_roots()):
         return resolved
@@ -204,8 +213,8 @@ def _check_upload_size(content: bytes) -> None:
 
 def _database_path_from_request(
     *,
-    database: Optional[str] = None,
-    library_id: Optional[str] = None,
+    database: str | None = None,
+    library_id: str | None = None,
 ) -> Path:
     library = _get_pics_library(library_id)
     if library_id and library is None:
@@ -216,13 +225,13 @@ def _database_path_from_request(
         try:
             path = _resolve_path(database or species_database_path())
         except PathAccessError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not path.exists() or not path.is_file():
         raise HTTPException(status_code=404, detail="SQLite PICS database not found")
     return path
 
 
-def _curve_payload(curve: dict) -> Dict[str, Any]:
+def _curve_payload(curve: dict) -> dict[str, Any]:
     exact_mz = float(curve.get("mz_exact_mean", curve["mz"]))
     nominal_mz = int(
         round(float(curve.get("mz_rounded", curve.get("mz", exact_mz))))
@@ -241,7 +250,7 @@ def _curve_payload(curve: dict) -> Dict[str, Any]:
 
 
 def _resolve_pie_curve(
-    curves: Dict[int | float, dict],
+    curves: dict[int | float, dict],
     requested_mz: int | float,
 ) -> tuple[int | float, dict] | None:
     """Resolve an API m/z to one precise curve and reject nominal ambiguity."""
@@ -279,7 +288,7 @@ def _resolve_pie_curve(
 
 
 @lru_cache(maxsize=8)
-def _load_species_database_cached(path: str, mtime: float) -> List[dict]:
+def _load_species_database_cached(path: str, mtime: float) -> list[dict]:
     _ = mtime
     database, _index = load_species_database(path)
     return database
@@ -298,7 +307,7 @@ def _read_pie_curve_upload_table(content: bytes, filename: str) -> pd.DataFrame:
         {"sep": ","},
         {"sep": r"\s+", "engine": "python"},
     )
-    last_error: Optional[Exception] = None
+    last_error: Exception | None = None
     for options in attempts:
         try:
             df = pd.read_csv(BytesIO(content), **options)
@@ -311,7 +320,7 @@ def _read_pie_curve_upload_table(content: bytes, filename: str) -> pd.DataFrame:
     return pd.read_csv(BytesIO(content))
 
 
-def _analysis_rows_from_long_pie_table(df: pd.DataFrame, filename: str) -> List[Dict[str, Any]]:
+def _analysis_rows_from_long_pie_table(df: pd.DataFrame, filename: str) -> list[dict[str, Any]]:
     mz_col = _find_column(df.columns, ["mz", "m/z", "mass", "mass_number", "质量数"])
     energy_col = _find_column(
         df.columns,
@@ -335,7 +344,7 @@ def _analysis_rows_from_long_pie_table(df: pd.DataFrame, filename: str) -> List[
     if not all([mz_col, energy_col, intensity_col]):
         return []
 
-    rows: List[Dict[str, Any]] = []
+    rows: list[dict[str, Any]] = []
     for _, row in df.iterrows():
         mz = pd.to_numeric(row[mz_col], errors="coerce")
         energy = pd.to_numeric(row[energy_col], errors="coerce")
@@ -365,7 +374,7 @@ def _analysis_rows_from_long_pie_table(df: pd.DataFrame, filename: str) -> List[
     return rows
 
 
-def _analysis_rows_from_wide_pie_table(df: pd.DataFrame, filename: str) -> List[Dict[str, Any]]:
+def _analysis_rows_from_wide_pie_table(df: pd.DataFrame, filename: str) -> list[dict[str, Any]]:
     energy_col = _find_column(
         df.columns,
         ["energy_ev", "energy", "photon_energy", "photon energy", "e_ev", "ev", "光子能量"],
@@ -387,7 +396,7 @@ def _analysis_rows_from_wide_pie_table(df: pd.DataFrame, filename: str) -> List[
         if col:
             skip_cols.add(col)
 
-    rows: List[Dict[str, Any]] = []
+    rows: list[dict[str, Any]] = []
     for column in df.columns:
         if column in skip_cols:
             continue
@@ -435,7 +444,7 @@ def _parse_uploaded_pie_curves(content: bytes, filename: str) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def _backup_database(database_path: Path) -> Optional[Path]:
+def _backup_database(database_path: Path) -> Path | None:
     if not database_path.exists():
         return None
     backup_dir = database_path.parent / "backups"
@@ -446,13 +455,13 @@ def _backup_database(database_path: Path) -> Optional[Path]:
 
 
 def _write_pics_records_to_path(
-    records: List[Dict[str, Any]],
+    records: list[dict[str, Any]],
     database_path: Path,
     mode: str,
     confirm_overwrite: bool,
     *,
     backup: bool,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     backup_path = _backup_database(database_path) if backup else None
     result = write_pics_records(
         records, database_path, mode=mode, confirm_overwrite=confirm_overwrite
@@ -464,7 +473,7 @@ def _write_pics_records_to_path(
     return result
 
 
-def _write_pics_records(records: List[Dict[str, Any]], mode: str, confirm_overwrite: bool) -> Dict[str, Any]:
+def _write_pics_records(records: list[dict[str, Any]], mode: str, confirm_overwrite: bool) -> dict[str, Any]:
     return _write_pics_records_to_path(
         records,
         _default_database_path(),
@@ -474,7 +483,7 @@ def _write_pics_records(records: List[Dict[str, Any]], mode: str, confirm_overwr
     )
 
 
-def _create_session_pics_library(records: List[Dict[str, Any]], filename: str) -> Dict[str, Any]:
+def _create_session_pics_library(records: list[dict[str, Any]], filename: str) -> dict[str, Any]:
     library_id = uuid.uuid4().hex
     database_path = Path(tempfile.gettempdir()) / "bl03u_mstool_pics" / f"{library_id}.sqlite"
     result = _write_pics_records_to_path(
@@ -504,8 +513,8 @@ def _create_session_pics_library(records: List[Dict[str, Any]], filename: str) -
 
 def _pie_summary(
     analysis_df: pd.DataFrame,
-    curves: Dict[int | float, dict],
-) -> Dict[str, Any]:
+    curves: dict[int | float, dict],
+) -> dict[str, Any]:
     energy_count = int(analysis_df["energy"].nunique()) if not analysis_df.empty else 0
     file_count = (
         int(analysis_df.groupby("energy")["file_count"].first().sum())
@@ -554,13 +563,16 @@ def _pie_artifacts(
     *,
     source_label: str,
     peak_source: str,
-    database_reference: Dict[str, Any],
+    database_reference: dict[str, Any],
     payload: PieStartPayload | None,
+    peak_settings: dict | None = None,
     analysis_df: pd.DataFrame,
-    curves: Dict[int | float, dict],
-    fits: Dict[int | float, dict] | None = None,
-) -> tuple[Dict[str, Any], Dict[str, Any]]:
-    parameters: Dict[str, Any] = {"peak_source": peak_source, **database_reference}
+    curves: dict[int | float, dict],
+    fits: dict[int | float, dict] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    parameters: dict[str, Any] = {"peak_source": peak_source, **database_reference}
+    if peak_settings is not None:
+        parameters["peak_detection"] = peak_settings
     if payload is not None:
         parameters.update(
             {
@@ -598,10 +610,10 @@ def _public_path_label(path: str | Path) -> str:
 
 def _database_artifact_reference(
     *,
-    database: Optional[str] = None,
-    library_id: Optional[str] = None,
+    database: str | None = None,
+    library_id: str | None = None,
     resolved_path: Path,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     if library_id:
         return {"database_scope": "session", "library_id": library_id}
     if database:
@@ -609,7 +621,7 @@ def _database_artifact_reference(
     return {"database_scope": "server", "database_name": resolved_path.name}
 
 
-def _query_fit_candidates(database_path: Path, mz: int) -> List[Dict[str, Any]]:
+def _query_fit_candidates(database_path: Path, mz: int) -> list[dict[str, Any]]:
     with sqlite3.connect(database_path) as conn:
         conn.row_factory = sqlite3.Row
         rows = conn.execute(
@@ -646,12 +658,12 @@ def _query_fit_candidates(database_path: Path, mz: int) -> List[Dict[str, Any]]:
     ]
 
 
-def _load_species_records_by_ids(database_path: Path, species_ids: List[int]) -> List[dict]:
+def _load_species_records_by_ids(database_path: Path, species_ids: list[int]) -> list[dict]:
     unique_ids = sorted({int(value) for value in species_ids})
     if not unique_ids:
         return []
     placeholders = ",".join("?" for _ in unique_ids)
-    records: List[dict] = []
+    records: list[dict] = []
     with sqlite3.connect(database_path) as conn:
         conn.row_factory = sqlite3.Row
         species_rows = conn.execute(
@@ -688,17 +700,17 @@ def _load_species_records_by_ids(database_path: Path, species_ids: List[int]) ->
     return records
 
 
-def _parse_species_ids(value: Optional[str]) -> List[int]:
+def _parse_species_ids(value: str | None) -> list[int]:
     if not value:
         return []
-    ids: List[int] = []
+    ids: list[int] = []
     for token in re.split(r"[,，;；\s]+", value.strip()):
         if not token:
             continue
         try:
             ids.append(int(token))
-        except ValueError:
-            raise HTTPException(status_code=400, detail=f"无法解析候选 PICS id: {token}")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"无法解析候选 PICS id: {token}") from exc
     return sorted(set(ids))
 
 
@@ -713,12 +725,12 @@ def _run_pie_job(job_id: str, payload: PieStartPayload) -> None:
             )
         except HTTPException as exc:
             if payload.library_id:
-                raise FileNotFoundError("临时 PICS 工作库不存在，请重新上传 PICS 数据")
-            raise FileNotFoundError(str(exc.detail))
+                raise FileNotFoundError("临时 PICS 工作库不存在，请重新上传 PICS 数据") from exc
+            raise FileNotFoundError(str(exc.detail)) from exc
         if not folder.exists() or not folder.is_dir():
             raise FileNotFoundError(f"PIE扫描文件夹不存在: {folder}")
 
-        manual_peak_path: Optional[str] = None
+        manual_peak_path: str | None = None
         peak_source = payload.peak_source
         if peak_source == "manual":
             if not payload.manual_peak_path:
@@ -747,6 +759,7 @@ def _run_pie_job(job_id: str, payload: PieStartPayload) -> None:
 
         _update_job(job_id, message="正在生成PIE曲线")
         peak_kwargs = peak_config.to_peak_kwargs()
+        peak_kwargs.update(payload.model_dump(include={"tof_min_snr", "detection_min_idx"}, exclude_none=True))
         analysis_df = analyze_pie_folder(
             folder,
             calibration=calibration,
@@ -775,6 +788,7 @@ def _run_pie_job(job_id: str, payload: PieStartPayload) -> None:
                 resolved_path=database_path,
             ),
             payload=payload,
+            peak_settings=peak_kwargs,
             analysis_df=analysis_df,
             curves=curves,
         )

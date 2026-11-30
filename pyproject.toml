@@ -18,7 +18,6 @@ dependencies = [
     "pydantic",
     "PyQt6",
     "pyqtgraph",
-    "PyWavelets",
     "PyYAML",
     "rdkit",
     "requests",

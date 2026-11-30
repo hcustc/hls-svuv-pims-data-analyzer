@@ -56,7 +56,7 @@ flowchart LR
     subgraph L1["公共预处理与峰信息层"]
         IO["谱图读取\nspectrum_io.read_spectrum"]
         CAL["TOF -> m/z 标定\ncalibration.py"]
-        PEAK["寻峰 / 卡峰 / 高斯拟合\nprominence | legacy | cwt\nmanual peak ranges"]
+        PEAK["寻峰 / 卡峰 / 高斯拟合\ntof_physics | joint\nmanual peak ranges"]
         AREA["峰面积积分与归一化\nbaseline / gaussian area\nIO 光强归一化\n空白扣除 / 质量歧视"]
         PEAKART["谱图分析产物\n峰列表、峰边界、拟合参数\nanalysis/spectrum/"]
     end

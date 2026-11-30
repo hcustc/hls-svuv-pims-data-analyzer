@@ -1073,3 +1073,32 @@ def test_recompute_peak_info_refreshes_loaded_scan_with_manual_ranges(qapp):
             assert info["matched_species"] == ["ManualSpecies"]
     finally:
         dialog.deleteLater()
+
+
+@pytest.mark.parametrize("origin", [1, 4001])
+def test_project_peak_set_mole_fraction_uses_integrating_scan_origin(qapp, tmp_path, origin):
+    from bl03u_masstool.core.peak_sets import create_peak_set
+
+    scan = tmp_path / "10.0eV"
+    scan.mkdir()
+    y = np.zeros(140)
+    y[50:53] = [3, 11, 5]
+    y[53] = 100  # A one-bin shift changes the integral.
+    header = ["Temperature:300 C", "IO:1 nA"] + ["header"] * 8
+    data = y if origin == 1 else np.column_stack([origin + np.arange(len(y)), y])
+    np.savetxt(scan / "scan.txt", data, header="\n".join(header), comments="")
+    record = create_peak_set(
+        tmp_path, content=(
+            f"label,peak_index,mz,left_bound,right_bound\nA,{origin + 51},10,{origin + 50},{origin + 52}\n"
+        ).encode(), extension="csv", label="manual", origin="test", manifest={"peak_coordinates": "file_tof"},
+    )
+    dialog = MoleFractionDialog(Calibration(0, 1, 0), None)
+    try:
+        dialog.project_settings = ProjectSettings(output_dir=str(tmp_path), active_peak_set_id=record.peak_set_id,
+                                                  manual_peak_file=record.peak_file)
+        assert dialog._load_energy_folders([scan], show_message=False) == 1
+        assert dialog._get_signal_from_scan_data(10, 10) == {300: 19}
+        peak, = dialog.temperature_scan_data[10][300]["peaks_info"]
+        assert (peak["left_idx"], peak["right_idx"], peak["mz_raw"]) == (50, 52, origin + 51)
+    finally:
+        dialog.deleteLater()

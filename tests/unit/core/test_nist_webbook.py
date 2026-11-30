@@ -1,27 +1,13 @@
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
 import os
 import socket
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from threading import Event
 from types import SimpleNamespace
 
-import numpy as np
-import pandas as pd
 import pytest
 
-from bl03u_masstool.core.calibration import Calibration, fit_quadratic_calibration
-from bl03u_masstool.core.cwt_peak_detection import CwtPeakDetectionConfig, detect_peaks_cwt
-from bl03u_masstool.core.config import load_calibration_config, load_calibration_points, species_database_path
-from bl03u_masstool.core.integration import integrate_peak, load_peak_config
-from bl03u_masstool.core.isotope import (
-    calculate_isotope_distribution,
-    formula_monoisotopic_mass,
-    formula_nominal_mass,
-    generate_formula_candidates,
-    parse_element_count_ranges,
-    parse_formula,
-)
 from bl03u_masstool.core import nist_webbook
 from bl03u_masstool.core.nist_webbook import (
     NistCompoundIonization,
@@ -34,24 +20,6 @@ from bl03u_masstool.core.nist_webbook import (
     pick_evaluated_ie,
     select_species_ionization_energy,
 )
-from bl03u_masstool.core.normalization import extract_light_intensity
-from bl03u_masstool.core import peak_detection as peak_detection_module
-from bl03u_masstool.core.peak_detection import GaussianFit, Peak, detect_peaks_ensemble, detect_peaks_in_range, detect_peaks_prominence
-from bl03u_masstool.core.peak_ranges import load_peak_ranges
-from bl03u_masstool.core.pie_analysis import (
-    analyze_pie_folder,
-    build_pie_curves,
-    fit_species_combination_with_curve,
-    load_species_database,
-    save_species_database_sqlite,
-)
-from bl03u_masstool.core.temperature_scan import (
-    analyze_temperature_folder,
-    build_temperature_curves,
-    classify_temperature_curve,
-    compute_kr_expansion_factors,
-)
-
 
 NIST_IE_HTML = """
 <html><body>

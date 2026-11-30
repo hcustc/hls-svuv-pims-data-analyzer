@@ -1,51 +1,42 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, asdict
 import os
-from pathlib import Path
 import tempfile
-from typing import Any
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Literal
 
 import yaml
 
 from .calibration import Calibration
 from .runtime_paths import ensure_user_copy, resource_path, runtime_read_path, writable_path
 
-
 PROJECT_ROOT = resource_path(".")
 CONFIG_ROOT = Path("config")
 DEFAULT_APP_CONFIG = CONFIG_ROOT / "app.yaml"
 
 
+PeakAlgorithm = Literal["tof_physics"]
+DEFAULT_PEAK_ALGORITHM: PeakAlgorithm = "tof_physics"
+_RETIRED_PEAK_ALGORITHMS = {"legacy", "prominence", "cwt", "ensemble", "adaptive"}
+
+
+def normalize_peak_algorithm(value: str) -> PeakAlgorithm:
+    """Migrate saved detector names at the input boundary."""
+    name = value.strip().lower() if isinstance(value, str) else None
+    if name == DEFAULT_PEAK_ALGORITHM or name in _RETIRED_PEAK_ALGORITHMS:
+        return DEFAULT_PEAK_ALGORITHM
+    raise ValueError(f"Unknown peak detection algorithm: {value!r}")
+
+
 @dataclass
 class PeakDetectionConfig:
-    algorithm: str = "ensemble"
+    algorithm: PeakAlgorithm = DEFAULT_PEAK_ALGORITHM
     detection_min_idx: int = 3000
-    threshold_end: float = 2.0
-    min_intensity: float = 3.0
-    nearby_peak_window: int = 30
-    duplicate_window: int = 20
-    weak_tail_early_window: int = 90
-    weak_tail_late_window: int = 50
-    weak_tail_ratio: float = 5.0
-    gaussian_window_max: int = 30
-    gaussian_boundary_scale: float = 1.5
-    boundary_padding: int = 2
-    prominence_ratio: float = 0.005
-    smoothing_window: int = 5
-    smoothing_poly_order: int = 2
-    baseline_window: int = 301
-    baseline_percentile: float = 5.0
-    min_peak_width: int = 1
-    max_peak_width: int = 80
-    # CWT parameters
-    cwt_snr_threshold: float = 0.02
-    cwt_wavelet_max_width: int = 30
-    weak_tail_cutoff_idx: int = 15000
-    # Ensemble-specific parameters
-    vote_threshold: float = 0.667
-    min_intensity_for_single_vote: float = 5.0
-    mz_tolerance: float = 0.2
+    tof_min_snr: float = 4.0
+
+    def __post_init__(self) -> None:
+        self.algorithm = normalize_peak_algorithm(self.algorithm)
 
     def to_peak_kwargs(self) -> dict[str, Any]:
         """Convert to kwargs dict for detect_peaks_by_algorithm()."""
@@ -193,29 +184,7 @@ def load_peak_detection_config(path: str | Path | None = None) -> PeakDetectionC
     return PeakDetectionConfig(
         algorithm=str(defaults["algorithm"]),
         detection_min_idx=int(defaults["detection_min_idx"]),
-        threshold_end=float(defaults["threshold_end"]),
-        min_intensity=float(defaults["min_intensity"]),
-        nearby_peak_window=int(defaults["nearby_peak_window"]),
-        duplicate_window=int(defaults["duplicate_window"]),
-        weak_tail_early_window=int(defaults["weak_tail_early_window"]),
-        weak_tail_late_window=int(defaults["weak_tail_late_window"]),
-        weak_tail_ratio=float(defaults["weak_tail_ratio"]),
-        gaussian_window_max=int(defaults["gaussian_window_max"]),
-        gaussian_boundary_scale=float(defaults["gaussian_boundary_scale"]),
-        boundary_padding=int(defaults["boundary_padding"]),
-        prominence_ratio=float(defaults["prominence_ratio"]),
-        smoothing_window=int(defaults["smoothing_window"]),
-        smoothing_poly_order=int(defaults["smoothing_poly_order"]),
-        baseline_window=int(defaults["baseline_window"]),
-        baseline_percentile=float(defaults["baseline_percentile"]),
-        min_peak_width=int(defaults["min_peak_width"]),
-        max_peak_width=int(defaults["max_peak_width"]),
-        cwt_snr_threshold=float(defaults["cwt_snr_threshold"]),
-        cwt_wavelet_max_width=int(defaults["cwt_wavelet_max_width"]),
-        weak_tail_cutoff_idx=int(defaults["weak_tail_cutoff_idx"]),
-        vote_threshold=float(defaults["vote_threshold"]),
-        min_intensity_for_single_vote=float(defaults["min_intensity_for_single_vote"]),
-        mz_tolerance=float(defaults["mz_tolerance"]),
+        tof_min_snr=float(defaults["tof_min_snr"]),
     )
 
 

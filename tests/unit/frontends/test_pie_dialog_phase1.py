@@ -1,3 +1,5 @@
+# Qt setup and optional dependency checks must precede GUI imports.
+# ruff: noqa: E402
 """
 Phase 1 Tests for PIE Dialog: per-m/z configuration preservation and concurrency guards.
 """
@@ -14,7 +16,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 pytest.importorskip("PyQt6")
 try:
-    from PyQt6 import QtWidgets, QtCore
+    from PyQt6 import QtCore, QtWidgets
 except ImportError as e:
     pytest.skip(f"PyQt6 display libraries not available: {e}", allow_module_level=True)
 
@@ -35,8 +37,8 @@ from bl03u_masstool.core.nist_webbook import (
 )
 from bl03u_masstool.core.pie_analysis import PieSegmentSummary
 from bl03u_masstool.core.pie_state import PieStateManager
-from bl03u_masstool.core.project_settings import ProjectSettings
 from bl03u_masstool.core.project_lifecycle import project_root
+from bl03u_masstool.core.project_settings import ProjectSettings
 from bl03u_masstool.frontends.pyqt_app.pie import dialog as pie_dialog_module
 from bl03u_masstool.frontends.pyqt_app.pie.dialog import PIESpeciesFitDialog
 
@@ -713,7 +715,7 @@ def test_pie_parameters_follow_selected_data_source(pie_dialog, tmp_path):
         cal_c=-1.25,
         pie_energy_decimals=3,
         pie_integration_method="baseline",
-        min_intensity=17.0,
+        tof_min_snr=17.0,
     )
     pie_dialog.set_project_settings(ps, activate_project_scope=True)
 
@@ -724,7 +726,7 @@ def test_pie_parameters_follow_selected_data_source(pie_dialog, tmp_path):
     assert project_effective.to_calibration() == ps.to_calibration()
     assert project_effective.pie_energy_decimals == 3
     assert project_effective.pie_integration_method == "baseline"
-    assert project_effective.to_peak_detection_config().min_intensity == 17.0
+    assert project_effective.to_peak_detection_config().tof_min_snr == 17.0
 
     pie_dialog.set_pie_source_scope("temporary")
     assert pie_dialog.temporary_settings_source == "project"
@@ -739,7 +741,7 @@ def test_pie_parameters_follow_selected_data_source(pie_dialog, tmp_path):
     assert effective is not ps
     assert effective.pie_energy_decimals == 3
     assert effective.pie_integration_method == "baseline"
-    assert effective.to_peak_detection_config().min_intensity == 17.0
+    assert effective.to_peak_detection_config().tof_min_snr == 17.0
     assert pie_dialog._pie_cache_dir() != tmp_path / "project" / "analysis" / "pie" / "cache"
 
     effective.cal_a = 8.0

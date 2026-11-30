@@ -106,6 +106,7 @@ function defaultWebProjectSettings() {
       mass_discrimination: 1,
     },
     function_params: {
+      peak_detection: { tof_min_snr: null, detection_min_idx: null },
       pie: {
         energy_decimals: 1,
         recursive: true,
@@ -133,6 +134,10 @@ function mergeWebProjectSettings(stored) {
     function_params: {
       ...defaults.function_params,
       ...(source.function_params || {}),
+      peak_detection: {
+        tof_min_snr: source.function_params?.peak_detection?.tof_min_snr ?? null,
+        detection_min_idx: source.function_params?.peak_detection?.detection_min_idx ?? null,
+      },
       pie: { ...defaults.function_params.pie, ...((source.function_params || {}).pie || {}) },
       pics: { ...defaults.function_params.pics, ...((source.function_params || {}).pics || {}) },
     },
@@ -187,6 +192,8 @@ function applyProjectSettingsToForms() {
   setFieldValue("pics-database-path", settings.data_sources.pics_database_path);
   setFieldValue("pie-photon-correction", settings.normalization.pie_photon_mode !== "off");
   setFieldValue("light-source", settings.normalization.light_source);
+  setFieldValue("tof-min-snr", settings.function_params.peak_detection.tof_min_snr);
+  setFieldValue("detection-min-idx", settings.function_params.peak_detection.detection_min_idx);
   setFieldValue("energy-decimals", settings.function_params.pie.energy_decimals);
   setFieldValue("recursive", settings.function_params.pie.recursive);
   setFieldValue("gaussian", settings.function_params.pie.prefer_gaussian);
@@ -219,6 +226,10 @@ function collectProjectSettingsFromForms() {
     },
     function_params: {
       ...current.function_params,
+      peak_detection: {
+        tof_min_snr: fieldValue("tof-min-snr") === "" ? null : numericFieldValue("tof-min-snr", null, { min: 0.1 }),
+        detection_min_idx: fieldValue("detection-min-idx") === "" ? null : Math.floor(numericFieldValue("detection-min-idx", 0, { min: 0 })),
+      },
       pie: {
         ...current.function_params.pie,
         energy_decimals: numericFieldValue("energy-decimals", 1, { min: 0, max: 6 }),
@@ -242,6 +253,7 @@ function settingsStatus(text, kind = "") {
 }
 
 function updateProjectSettingSummaries() {
+  $("tof-min-snr").disabled = $("detection-min-idx").disabled = $("peak-source").value === "manual";
   const settings = state.projectSettings;
   const projectName = settings.project.project_name || "未命名项目";
   const pieSummary = $("pie-settings-summary");
@@ -740,6 +752,7 @@ function payloadFromForm() {
     library_id: state.picsLibraryId || null,
     database: configuredPicsDatabasePath() || null,
     peak_source: peakSource,
+    ...(peakSource === "auto" ? settings.function_params.peak_detection : {}),
     manual_peak_path: peakSource === "manual" ? settings.data_sources.manual_peak_file.trim() || null : null,
     target_mz: $("target-mz").value.trim() || null,
     recursive: Boolean(settings.function_params.pie.recursive),

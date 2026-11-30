@@ -1,19 +1,27 @@
 from __future__ import annotations
 
 import logging
-from pathlib import Path
 import re
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-from .calibration import Calibration
+from .calibration import DEFAULT_CALIBRATION, Calibration
+from .config import DEFAULT_PEAK_ALGORITHM, PeakDetectionConfig, normalize_peak_algorithm
 from .integration import integrate_peaks_with_method, resolve_integration_method
+from .joint_peak_detection import detect_peaks_joint
 from .normalization import extract_light_intensity
-from .peak_ranges import load_peak_ranges, peak_ranges_to_peaks
 from .peak_detection import detect_peaks_by_algorithm
-from .spectrum_io import Spectrum, find_filename_replicate_groups, filename_replicate_key, list_spectrum_files, read_spectrum
-
+from .peak_ranges import load_scan_integration_peaks
+from .spectrum_io import (
+    Spectrum,
+    aligned_spectrum_matrix,
+    filename_replicate_key,
+    find_filename_replicate_groups,
+    list_spectrum_files,
+    read_spectrum,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -185,29 +193,13 @@ def _empty_temperature_dataframe() -> pd.DataFrame:
 def analyze_temperature_folder(
     folder: str | Path,
     *,
-    calibration: Calibration = Calibration(),
-    algorithm: str = "legacy",
-    threshold_end: float = 2,
-    min_intensity: float = 3,
+    calibration: Calibration = DEFAULT_CALIBRATION,
+    algorithm: str = DEFAULT_PEAK_ALGORITHM,
+    tof_min_snr: float = 4.0,
     prefer_gaussian: bool = True,
     integration_method: str | None = None,
     reference_mode: str = "sum",
     detection_min_idx: int = 3000,
-    nearby_peak_window: int = 30,
-    duplicate_window: int = 20,
-    weak_tail_early_window: int = 90,
-    weak_tail_late_window: int = 50,
-    weak_tail_ratio: float = 5,
-    gaussian_window_max: int = 30,
-    gaussian_boundary_scale: float = 1.5,
-    boundary_padding: int = 2,
-    prominence_ratio: float = 0.005,
-    smoothing_window: int = 5,
-    smoothing_poly_order: int = 2,
-    baseline_window: int = 301,
-    baseline_percentile: float = 5.0,
-    min_peak_width: int = 1,
-    max_peak_width: int = 80,
     manual_peak_path: str | Path | None = None,
     photon_normalize: bool = False,
     kr_correct: bool = False,
@@ -215,12 +207,6 @@ def analyze_temperature_folder(
     mass_discrimination: float = 1.0,
     light_source: str = "io",
     expansion_factors: dict[float, float] | None = None,
-    vote_threshold: float = 0.667,
-    min_intensity_for_single_vote: float = 5.0,
-    mz_tolerance: float = 0.2,
-    cwt_snr_threshold: float = 0.02,
-    cwt_wavelet_max_width: int = 30,
-    weak_tail_cutoff_idx: int = 15000,
     temp_curve_class_change_threshold: float = 0.25,
     temp_curve_class_peak_fraction: float = 0.65,
     replicate_mode: str = "off",
@@ -234,6 +220,7 @@ def analyze_temperature_folder(
     KrCorrectionError rejects unusable Kr references, expansion factors, or
     corrected values instead of returning a curve with fabricated zero signals.
     """
+    normalize_peak_algorithm(algorithm)
     files = _iter_temperature_files(folder, (".txt",))
     source = light_source.lower()
     if source not in {"io", "beam_current"}:
@@ -269,41 +256,28 @@ def analyze_temperature_folder(
         return _empty_temperature_dataframe()
 
     if manual_peak_path:
-        reference_peaks = peak_ranges_to_peaks(load_peak_ranges(manual_peak_path, calibration=calibration))
+        reference_peaks = load_scan_integration_peaks(manual_peak_path, calibration, [item[2] for item in spectra])
         ref_temperature = max(item[0] for item in spectra)
         reference_source = Path(manual_peak_path).name
+    elif reference_mode == "sum" and len(spectra) > 1:
+        offset, matrix = aligned_spectrum_matrix([item[2] for item in spectra])
+        reference_peaks = detect_peaks_joint(
+            matrix, time_offset=offset, calibration=calibration,
+            peak_config=PeakDetectionConfig(detection_min_idx=detection_min_idx, tof_min_snr=tof_min_snr),
+        ).peaks
+        reference_source = "joint"
+        ref_temperature = max(item[0] for item in spectra)
     else:
         ref_temperature, ref_spectrum, reference_source = _build_reference_spectrum(spectra, reference_mode)
         reference_peaks = detect_peaks_by_algorithm(
             ref_spectrum.y,
             algorithm=algorithm,
+            tof_min_snr=tof_min_snr,
             calibration=calibration,
             start_idx=0,
-            end_idx=len(ref_spectrum.y) - 1,
+            end_idx=len(ref_spectrum.y),
+            time_offset=float(ref_spectrum.x[0]) if len(ref_spectrum.x) else 0.0,
             detection_min_idx=detection_min_idx,
-            threshold_end=threshold_end,
-            min_intensity=min_intensity,
-            nearby_peak_window=nearby_peak_window,
-            duplicate_window=duplicate_window,
-            weak_tail_early_window=weak_tail_early_window,
-            weak_tail_late_window=weak_tail_late_window,
-            weak_tail_ratio=weak_tail_ratio,
-            gaussian_window_max=gaussian_window_max,
-            gaussian_boundary_scale=gaussian_boundary_scale,
-            boundary_padding=boundary_padding,
-            prominence_ratio=prominence_ratio,
-            smoothing_window=smoothing_window,
-            smoothing_poly_order=smoothing_poly_order,
-            baseline_window=baseline_window,
-            baseline_percentile=baseline_percentile,
-            min_peak_width=min_peak_width,
-            max_peak_width=max_peak_width,
-            vote_threshold=vote_threshold,
-            min_intensity_for_single_vote=min_intensity_for_single_vote,
-            mz_tolerance=mz_tolerance,
-            cwt_snr_threshold=cwt_snr_threshold,
-            cwt_wavelet_max_width=cwt_wavelet_max_width,
-            weak_tail_cutoff_idx=weak_tail_cutoff_idx,
         )
 
     configured_integration_method = _normalize_integration_method(
@@ -318,7 +292,7 @@ def analyze_temperature_folder(
             prefer_gaussian=prefer_gaussian,
             integration_method=configured_integration_method,
         )
-        for peak, (raw_area, actual_integration_method) in zip(reference_peaks, integrated_peaks):
+        for peak, (raw_area, actual_integration_method) in zip(reference_peaks, integrated_peaks, strict=False):
             photon_area = raw_area / io_current if photon_normalize else raw_area
             rows.append(
                 {
@@ -427,7 +401,7 @@ def _build_reference_spectrum(spectra: list[tuple], reference_mode: str) -> tupl
     return (
         ref_temperature,
         Spectrum(
-            x=np.arange(1, min_len + 1, dtype=float),
+            x=spectra[0][2].x[:min_len],
             y=y_sum,
             metadata_lines=[],
             path=None,
@@ -561,7 +535,7 @@ def _select_kr_reference_peak_rows(
     ):
         working["_kr_peak_identity"] = [
             f"bounds:{int(left)}:{int(right)}"
-            for left, right in zip(working["left_bound"], working["right_bound"])
+            for left, right in zip(working["left_bound"], working["right_bound"], strict=False)
         ]
     else:
         working["_kr_peak_identity"] = pd.to_numeric(
@@ -805,7 +779,7 @@ def annotate_temperature_curve_groups(
     peak_identities = list(
         zip(
             result["mz_rounded"].astype(int),
-            result["_temperature_peak_track"].astype(int),
+            result["_temperature_peak_track"].astype(int), strict=False,
         )
     )
     defaults = (
@@ -829,24 +803,16 @@ def annotate_temperature_curve_groups(
 def compute_kr_expansion_factors(
     folder: str | Path,
     *,
-    calibration: Calibration = Calibration(),
+    calibration: Calibration = DEFAULT_CALIBRATION,
     kr_mz: int = 84,
+    algorithm: str = DEFAULT_PEAK_ALGORITHM,
+    tof_min_snr: float = 4.0,
     manual_peak_path: str | Path | None = None,
     light_source: str = "io",
-    threshold_end: float = 2,
-    min_intensity: float = 3,
     prefer_gaussian: bool = True,
     integration_method: str | None = None,
     reference_mode: str = "sum",
     detection_min_idx: int = 3000,
-    nearby_peak_window: int = 30,
-    duplicate_window: int = 20,
-    weak_tail_early_window: int = 90,
-    weak_tail_late_window: int = 50,
-    weak_tail_ratio: float = 5,
-    gaussian_window_max: int = 30,
-    gaussian_boundary_scale: float = 1.5,
-    boundary_padding: int = 2,
     use_highest_energy: bool = False,
 ) -> pd.DataFrame:
     """计算Kr膨胀系数，自动处理多能量温度扫描数据。
@@ -865,20 +831,12 @@ def compute_kr_expansion_factors(
     result = analyze_temperature_folder(
         folder,
         calibration=calibration,
-        threshold_end=threshold_end,
-        min_intensity=min_intensity,
+        algorithm=algorithm,
+        tof_min_snr=tof_min_snr,
         prefer_gaussian=prefer_gaussian,
         integration_method=integration_method,
         reference_mode=reference_mode,
         detection_min_idx=detection_min_idx,
-        nearby_peak_window=nearby_peak_window,
-        duplicate_window=duplicate_window,
-        weak_tail_early_window=weak_tail_early_window,
-        weak_tail_late_window=weak_tail_late_window,
-        weak_tail_ratio=weak_tail_ratio,
-        gaussian_window_max=gaussian_window_max,
-        gaussian_boundary_scale=gaussian_boundary_scale,
-        boundary_padding=boundary_padding,
         manual_peak_path=manual_peak_path,
         photon_normalize=True,
         kr_correct=False,

@@ -1,3 +1,5 @@
+# Qt setup and optional dependency checks must precede GUI imports.
+# ruff: noqa: E402
 from __future__ import annotations
 
 import os
@@ -18,23 +20,25 @@ except ImportError as e:
 
 pytestmark = pytest.mark.gui
 
-from bl03u_masstool.core.project_settings import ProjectSettings
-from bl03u_masstool.core.project_settings import ProjectSettingsManager
-from bl03u_masstool.core.project_settings import load_factory_project_settings
-from bl03u_masstool.core.project_settings import load_project_settings
-from bl03u_masstool.core.project_settings import save_project_settings
-from bl03u_masstool.core.project_lifecycle import project_root
+from bl03u_masstool.core.peak_range_assessment import (
+    PeakRangeAssessment,
+    PeakRangeFitStatus,
+)
+from bl03u_masstool.core.peak_ranges import PeakRange
 from bl03u_masstool.core.peak_sets import (
     create_peak_set,
     import_peak_set,
     list_peak_sets,
     verify_peak_set,
 )
-from bl03u_masstool.core.peak_range_assessment import (
-    PeakRangeAssessment,
-    PeakRangeFitStatus,
+from bl03u_masstool.core.project_lifecycle import project_root
+from bl03u_masstool.core.project_settings import (
+    ProjectSettings,
+    ProjectSettingsManager,
+    load_factory_project_settings,
+    load_project_settings,
+    save_project_settings,
 )
-from bl03u_masstool.core.peak_ranges import PeakRange
 from bl03u_masstool.frontends.pyqt_app.common.widgets import AnalysisEmptyState
 from bl03u_masstool.frontends.pyqt_app.normalization.widget import FunctionDefaultsWidget
 from bl03u_masstool.frontends.pyqt_app.spectrum.workbench import MainWindow
@@ -453,11 +457,8 @@ def test_function_defaults_apply_to_project_settings(qapp):
         )
         widget.set_project_settings(ps)
 
-        index = widget.peak_algorithm_combo.findData("cwt")
-        assert index >= 0
-        widget.peak_algorithm_combo.setCurrentIndex(index)
         widget.peak_detection_min_idx_edit.setValue(4321)
-        widget.peak_min_intensity_edit.setValue(12.5)
+        widget.tof_snr_edit.setValue(12.5)
         peak_source_index = widget.temp_peak_source_combo.findData("manual")
         reference_index = widget.temp_reference_mode_combo.findData("individual")
         merge_index = widget.pie_merge_method_combo.findData("mean")
@@ -504,9 +505,9 @@ def test_function_defaults_apply_to_project_settings(qapp):
 
         widget.apply_to_settings(ps)
 
-        assert ps.peak_algorithm == "cwt"
+        assert ps.peak_algorithm == "tof_physics"
         assert ps.detection_min_idx == 4321
-        assert ps.min_intensity == pytest.approx(12.5)
+        assert ps.tof_min_snr == pytest.approx(12.5)
         # Peak source is derived by the project save service from the current
         # project baseline; the hidden compatibility control cannot overwrite it.
         assert ps.temp_peak_source == "auto"
@@ -539,6 +540,23 @@ def test_function_defaults_apply_to_project_settings(qapp):
         assert ps.mf_parent_initial_mf == pytest.approx(0.006)
         assert ps.mf_photon_energy == pytest.approx(11.2)
         assert ps.mf_reference_temperature == pytest.approx(575.0)
+    finally:
+        widget.deleteLater()
+
+
+def test_tof_settings_round_trip_with_only_physical_controls(qapp, tmp_path):
+    widget = FunctionDefaultsWidget()
+    try:
+        settings = ProjectSettings(tof_min_snr=4.5)
+        widget.set_project_settings(settings)
+        assert not hasattr(widget, "peak_algorithm_combo")
+        assert not hasattr(widget, "peak_min_intensity_edit")
+        assert widget.tof_snr_edit.value() == 4.5
+        widget.tof_snr_edit.setValue(5.25)
+        widget.apply_to_settings(settings)
+        path = tmp_path / "project.yaml"
+        save_project_settings(settings, path)
+        assert load_project_settings(path).to_peak_detection_config().tof_min_snr == 5.25
     finally:
         widget.deleteLater()
 
@@ -1536,7 +1554,7 @@ def test_temperature_parameters_follow_selected_data_source(qapp, tmp_path):
         cal_b=project_calibration.b,
         cal_c=project_calibration.c,
         temp_integration_method="baseline",
-        min_intensity=12.0,
+        tof_min_snr=12.0,
     )
     widget = TemperatureScanDialog(Calibration(a=0.0, b=1.0, c=0.0))
     try:
@@ -1546,7 +1564,7 @@ def test_temperature_parameters_follow_selected_data_source(qapp, tmp_path):
         assert widget.temperature_source_scope == "project"
         assert project_params["calibration"] == project_calibration
         assert project_params["integration_method"] == "baseline"
-        assert project_params["min_intensity"] == 12.0
+        assert project_params["peak_config"].tof_min_snr == 12.0
 
         widget.set_temperature_source_scope("temporary")
         assert widget.temporary_settings_source == "project"
@@ -1561,7 +1579,7 @@ def test_temperature_parameters_follow_selected_data_source(qapp, tmp_path):
         assert widget.temporary_params_hint.text() == "只影响本次临时分析，不会写回项目"
         assert params["calibration"] == project_calibration
         assert params["integration_method"] == "baseline"
-        assert params["min_intensity"] == 12.0
+        assert params["peak_config"].tof_min_snr == 12.0
         assert params["cache_dir"] != tmp_path / "project" / "analysis" / "temperature_scan" / "cache"
 
         widget.temporary_settings.cal_a = 9.0
@@ -3723,10 +3741,7 @@ def test_loaded_spectrum_axis_updates_after_second_project_calibration_edit(qapp
         cal_c=0.0,
         peak_algorithm="legacy",
         detection_min_idx=0,
-        threshold_end=0.5,
-        min_intensity=1.0,
-        nearby_peak_window=3,
-        duplicate_window=3,
+        tof_min_snr=1.0,
     )
     save_project_settings(ps, project_dir / "config" / "project.yaml")
 
@@ -3791,7 +3806,7 @@ def test_project_page_edits_apply_only_after_unified_save(qapp, tmp_path, monkey
         output_dir=str(project_dir),
         peak_algorithm="legacy",
         detection_min_idx=111,
-        min_intensity=3.0,
+        tof_min_snr=3.0,
         mass_discrimination=1.0,
         light_source="io",
         pie_photon_mode="none",
@@ -3814,11 +3829,8 @@ def test_project_page_edits_apply_only_after_unified_save(qapp, tmp_path, monkey
         window._apply_project_runtime_settings(ps)
         window.workspace_stack.setCurrentWidget(window.project_page)
 
-        algorithm_index = window.project_function_defaults_widget.peak_algorithm_combo.findData("cwt")
-        assert algorithm_index >= 0
-        window.project_function_defaults_widget.peak_algorithm_combo.setCurrentIndex(algorithm_index)
         window.project_function_defaults_widget.peak_detection_min_idx_edit.setValue(2222)
-        window.project_function_defaults_widget.peak_min_intensity_edit.setValue(12.5)
+        window.project_function_defaults_widget.tof_snr_edit.setValue(12.5)
 
         light_index = window.project_common_parameters_widget.light_source_combo.findData("beam_current")
         assert light_index >= 0
@@ -3826,31 +3838,31 @@ def test_project_page_edits_apply_only_after_unified_save(qapp, tmp_path, monkey
 
         window._on_project_tab_changed(2)
         unchanged = load_project_settings(project_dir / "config" / "project.yaml")
-        assert unchanged.peak_algorithm == "legacy"
-        assert window.project_settings_manager.snapshot().peak_algorithm == "legacy"
+        assert unchanged.peak_algorithm == "tof_physics"
+        assert window.project_settings_manager.snapshot().peak_algorithm == "tof_physics"
 
         assert window.save_and_apply_project_settings() is True
         window.switch_workspace_page("spectrum")
 
         active = window.project_settings_manager.snapshot()
-        assert active.peak_algorithm == "cwt"
+        assert active.peak_algorithm == "tof_physics"
         assert active.detection_min_idx == 2222
-        assert active.min_intensity == pytest.approx(12.5)
+        assert active.tof_min_snr == pytest.approx(12.5)
         assert active.light_source == "beam_current"
         assert active.pie_photon_mode == "none"
         assert active.mass_discrimination == pytest.approx(1.0)
 
-        assert window.current_peak_detection_config().algorithm == "cwt"
+        assert window.current_peak_detection_config().algorithm == "tof_physics"
         assert window.current_peak_detection_config().detection_min_idx == 2222
         assert window.normalization_settings.light_source == "beam_current"
-        assert window.temperature_page.project_settings.peak_algorithm == "cwt"
+        assert window.temperature_page.project_settings.peak_algorithm == "tof_physics"
         assert window.temperature_page.normalization_settings.mass_discrimination == pytest.approx(1.0)
-        assert window.pie_page.project_settings.peak_algorithm == "cwt"
+        assert window.pie_page.project_settings.peak_algorithm == "tof_physics"
         assert window.pie_page.normalization_settings.pie_photon_mode == "none"
 
         saved = load_project_settings(project_dir / "config" / "project.yaml")
         saved_yaml = yaml.safe_load((project_dir / "config" / "project.yaml").read_text(encoding="utf-8"))
-        assert saved.peak_algorithm == "cwt"
+        assert saved.peak_algorithm == "tof_physics"
         assert saved.detection_min_idx == 2222
         assert saved.light_source == "beam_current"
         assert saved.pie_photon_mode == "none"
@@ -3863,11 +3875,47 @@ def test_project_page_edits_apply_only_after_unified_save(qapp, tmp_path, monkey
         window.setup_plots(tof, intensity)
         window.auto_find_peaks()
         assert calls
-        assert calls[-1]["algorithm"] == "cwt"
+        assert calls[-1]["algorithm"] == "tof_physics"
         assert calls[-1]["detection_min_idx"] == 2222
-        assert calls[-1]["min_intensity"] == pytest.approx(12.5)
+        assert calls[-1]["tof_min_snr"] == pytest.approx(12.5)
     finally:
         window.project_settings_manager.clear_project_path()
+        window.deleteLater()
+
+
+def test_joint_detection_follows_plotted_folder_after_switching_tabs(qapp, tmp_path, monkeypatch):
+    from bl03u_masstool.core.config import PeakDetectionConfig
+    from bl03u_masstool.frontends.pyqt_app.spectrum import workbench
+
+    bins = np.arange(512)
+    rows = [40 * np.exp(-0.5 * ((bins - center) / 3.0) ** 2) for center in (150, 325)]
+    for i, row in enumerate(rows):
+        (tmp_path / f"scan{i}.txt").write_text("\n".join(["header"] * 10 + [str(y) for y in row]))
+
+    calls = []
+    detect_joint = workbench.detect_peaks_joint
+
+    def record_matrix(matrix, **kwargs):
+        calls.append(matrix.copy())
+        return detect_joint(matrix, **kwargs)
+
+    monkeypatch.setattr(workbench, "detect_peaks_joint", record_matrix)
+    monkeypatch.setattr(QtWidgets.QMessageBox, "warning", lambda _w, _t, message: pytest.fail(message))
+    window = MainWindow()
+    try:
+        window.folder_path.setText(str(tmp_path))
+        window.plot_graph_sum()
+        window.tabWidget.setCurrentIndex(0)
+        config = PeakDetectionConfig(detection_min_idx=0)
+        peaks = window.detect_peaks_for_config(window.current_plot_y, config)
+        np.testing.assert_allclose(calls[0], rows)
+        assert [peak.index for peak in peaks] == [150, 325]
+        assert window._current_spectrum_source_manifest()["mode"] == "sum"
+
+        window.setup_plots(bins, rows[0])
+        assert len(window.detect_peaks_for_config(rows[0], config)) == 1
+        assert len(calls) == 1
+    finally:
         window.deleteLater()
 
 
@@ -3880,10 +3928,7 @@ def test_workbench_peak_detection_preset_is_temporary(qapp, tmp_path):
         system="C6H6",
         output_dir=str(project_dir),
         peak_algorithm="ensemble",
-        min_intensity=3.0,
-        prominence_ratio=0.005,
-        vote_threshold=0.667,
-        min_intensity_for_single_vote=5.0,
+        tof_min_snr=3.0,
     )
     save_project_settings(ps, project_dir / "config" / "project.yaml")
 
@@ -3900,14 +3945,11 @@ def test_workbench_peak_detection_preset_is_temporary(qapp, tmp_path):
         adjusted = window._apply_peak_detection_preset(original)
 
         assert adjusted is not original
-        assert adjusted.min_intensity_for_single_vote == pytest.approx(50.0)
-        assert adjusted.prominence_ratio == pytest.approx(0.01)
-        assert window.project_settings_manager.get().min_intensity_for_single_vote == pytest.approx(5.0)
-        assert window.project_settings_manager.get().prominence_ratio == pytest.approx(0.005)
+        assert adjusted.tof_min_snr == pytest.approx(original.tof_min_snr * 1.25)
+        assert window.project_settings_manager.get().tof_min_snr == pytest.approx(3.0)
 
         saved = load_project_settings(project_dir / "config" / "project.yaml")
-        assert saved.min_intensity_for_single_vote == pytest.approx(5.0)
-        assert saved.prominence_ratio == pytest.approx(0.005)
+        assert saved.tof_min_snr == pytest.approx(3.0)
     finally:
         window.project_settings_manager.clear_project_path()
         window.deleteLater()
@@ -4107,8 +4149,8 @@ def test_workbench_previews_external_peak_ranges_without_activating_project(
     peak_file = tmp_path / "candidate.csv"
     peak_file.write_text(
         "label,peak_index,mz,left_bound,right_bound\n"
-        "centered,100,100,90,110\n"
-        "shifted,135,140,132,148\n",
+        "centered,50,100,40,60\n"
+        "shifted,85,140,82,98\n",
         encoding="utf-8",
     )
     monkeypatch.setattr(
@@ -4181,7 +4223,7 @@ def test_workbench_previews_external_peak_ranges_without_activating_project(
 def test_editing_previewed_peak_clears_stale_assessment(qapp, tmp_path, monkeypatch):
     peak_file = tmp_path / "candidate.csv"
     peak_file.write_text(
-        "label,peak_index,mz,left_bound,right_bound\nP,100,100,90,110\n",
+        "label,peak_index,mz,left_bound,right_bound\nP,50,100,40,60\n",
         encoding="utf-8",
     )
     monkeypatch.setattr(
@@ -4400,12 +4442,13 @@ def test_workbench_save_peak_ranges_registers_project_manual_file(qapp, tmp_path
 
         source_file = project_dir / "raw_data" / "single.txt"
         source_file.parent.mkdir(parents=True)
-        source_file.write_text("tof intensity\n96 1\n100 20\n104 1\n196 1\n200 15\n204 1\n", encoding="utf-8")
+        axis = np.arange(96, 205)
+        np.savetxt(source_file, np.column_stack([axis, np.ones_like(axis)]), header="\n".join(["header"] * 10),
+                   comments="")
         window.tabWidget.setCurrentIndex(0)
         window.lineEdit.setText(str(source_file))
         window.x_axis_mode = "tof"
-        window.current_time_offset = 0.0
-        window.setup_plots(np.array([96.0, 100.0, 104.0, 196.0, 200.0, 204.0]), np.array([1.0, 20.0, 1.0, 1.0, 15.0, 1.0]))
+        window.plot_graph()
 
         rows = [
             ["CH4", "100.2", "16.03", "1200.0", "96.0", "104.0"],
@@ -4495,7 +4538,7 @@ def test_workbench_auto_find_does_not_overwrite_project_peak_file(qapp, tmp_path
         temp_peak_source="manual",
         peak_algorithm="legacy",
         detection_min_idx=0,
-        min_intensity=1.0,
+        tof_min_snr=1.0,
     )
     save_project_settings(ps, project_dir / "config" / "project.yaml")
 
@@ -5235,6 +5278,56 @@ def test_project_management_exposes_only_current_peak_ranges(qapp, tmp_path):
         assert window.datasource_row_status_labels["manual_peak"].text() == "✓ 当前"
         assert verify_peak_set(project_dir, first).exists()
         assert verify_peak_set(project_dir, second).exists()
+    finally:
+        window.project_settings_manager.clear_project_path()
+        window.deleteLater()
+
+
+@pytest.mark.parametrize("open_before_spectrum", [False, True])
+def test_imported_array_windows_round_trip_through_workbench_project_save(
+    qapp, tmp_path, monkeypatch, open_before_spectrum,
+):
+    from bl03u_masstool.core.peak_ranges import load_scan_integration_peaks
+    from bl03u_masstool.core.spectrum_io import read_bl03u_txt
+
+    scan = tmp_path / "scan.txt"
+    axis = np.arange(4001, 4201)
+    np.savetxt(scan, np.column_stack([axis, axis]), header="\n".join(["header"] * 10), comments="")
+    external = tmp_path / "external.csv"
+    external.write_text("label,peak_index,mz,left_bound,right_bound\nA,30,10,28,32\n", encoding="utf-8")
+    imported = import_peak_set(tmp_path, external)
+    ps = ProjectSettings(output_dir=str(tmp_path), active_peak_set_id=imported.peak_set_id,
+                         manual_peak_file=str(verify_peak_set(tmp_path, imported)))
+    monkeypatch.setattr(QtWidgets.QMessageBox, "question", lambda *args: QtWidgets.QMessageBox.StandardButton.Yes)
+    monkeypatch.setattr(QtWidgets.QMessageBox, "information", lambda *args: None)
+    exported = tmp_path / "export.csv"
+    monkeypatch.setattr("bl03u_masstool.frontends.pyqt_app.spectrum.workbench.ensure_output_dir", lambda *args: tmp_path)
+    monkeypatch.setattr(QtWidgets.QFileDialog, "getSaveFileName", lambda *args: (str(exported), "CSV"))
+    monkeypatch.setattr(QtWidgets.QMessageBox, "critical", lambda *args: pytest.fail(str(args[2])))
+    window = MainWindow()
+    try:
+        window.project_settings_manager.set_project_path(tmp_path)
+        window.project_settings_manager.set(ps)
+        if open_before_spectrum:
+            assert window.open_project_peak_ranges(settings=ps, show_feedback=False)
+            window.save()
+            manifest = yaml.safe_load(exported.with_suffix(".manifest.yaml").read_text(encoding="utf-8"))
+            assert manifest["peak_coordinates"] == "array_index"
+        window.lineEdit.setText(str(scan))
+        window.plot_graph(trim_start=10)
+        if not open_before_spectrum:
+            assert window.open_project_peak_ranges(settings=ps, show_feedback=False)
+        assert window.peakData.item(0, 4).text() == "4029.00"
+        window.save_peak_ranges_to_project()
+        saved = window.project_settings_manager.snapshot()
+        assert saved.active_peak_set_id != imported.peak_set_id
+        spectra = [read_bl03u_txt(scan, trim_start=0)]
+        before, = load_scan_integration_peaks(external, ps.to_calibration(), spectra)
+        after, = load_scan_integration_peaks(saved.manual_peak_file, ps.to_calibration(), spectra)
+        assert (after.index, after.left_bound, after.right_bound) == (before.index, before.left_bound, before.right_bound)
+        window.save()
+        standalone, = load_scan_integration_peaks(exported, ps.to_calibration(), spectra)
+        assert standalone == after
     finally:
         window.project_settings_manager.clear_project_path()
         window.deleteLater()

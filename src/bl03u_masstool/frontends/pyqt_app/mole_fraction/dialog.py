@@ -29,16 +29,18 @@ from bl03u_masstool.core.isotope import (
 from bl03u_masstool.core.nist_webbook import default_nist_webbook_client
 from bl03u_masstool.core.output_paths import ensure_output_dir
 from bl03u_masstool.core.peak_sets import resolve_active_peak_file
-from bl03u_masstool.core.peak_ranges import load_peak_ranges
+from bl03u_masstool.core.peak_ranges import load_scan_integration_peaks
 from bl03u_masstool.core.pie_analysis import analyze_pie_folder, build_pie_curves, identify_species_for_mz_with_curve, load_species_database, analyze_multiple_pie_folders, merge_pie_segments
 from bl03u_masstool.core.pics_calculator import calc_pics_single_energy
 from bl03u_masstool.core.elements import get_all_elements_from_database, filter_species_by_elements, COMMON_ELEMENTS, parse_formula as parse_formula_elements, get_elements_from_formula
 from bl03u_masstool.core.normalization import NormalizationSettings, load_normalization_settings, save_normalization_settings
+from bl03u_masstool.core.project_lifecycle import project_root
 from bl03u_masstool.core.project_settings import (
     ProjectSettings,
     ProjectSettingsManager,
     load_factory_project_settings,
 )
+from bl03u_masstool.core.spectrum_io import Spectrum, read_bl03u_txt
 from bl03u_masstool.core.temperature_scan import (
     TEMPERATURE_CURVE_CLASS_LABELS,
     analyze_temperature_folder,
@@ -287,8 +289,6 @@ class MoleFractionDialog(QtWidgets.QWidget, DataFrameTableMixin):
         else:
             self.settings = ps.to_mole_fraction_settings()
         self._load_project_database_from_settings()
-        # 卡峰范围由项目管理统一维护，在此自动加载
-        self._load_peak_ranges_from_project()
         if hasattr(self, "spin_parent_mz"):
             self._setting_parent_mz = True
             self.spin_parent_mz.setValue(
@@ -1530,59 +1530,34 @@ class MoleFractionDialog(QtWidgets.QWidget, DataFrameTableMixin):
     def _apply_mz_calibration(self, raw_index):
         return self.calibration.a * raw_index ** 2 + self.calibration.b * raw_index + self.calibration.c
 
-    def _load_peak_ranges_from_project(self) -> None:
-        """从项目管理的 manual_peak_file 加载卡峰范围。
-
-        项目管理是卡峰配置的唯一来源；摩尔分数对话框不再提供独立的卡峰导入UI。
-        加载失败时静默回退到自动寻峰。
-        """
+    def _load_peak_ranges_from_project(self, spectra: list[Spectrum]) -> dict[float, tuple[int, int]] | None:
+        """Resolve approved windows against the raw scans being integrated."""
         ps = self.project_settings
-        manual_path = getattr(ps, "manual_peak_file", "") if ps is not None else ""
-        if ps is not None:
-            try:
-                resolved_peak = resolve_active_peak_file(
-                    ps.output_dir,
-                    active_peak_set_id=ps.active_peak_set_id,
-                    configured_peak_file=manual_path,
-                )
-                manual_path = str(resolved_peak) if resolved_peak is not None else ""
-            except (FileNotFoundError, ValueError):
-                self.peak_ranges = {}
-                return
-        if not manual_path or not Path(manual_path).exists():
-            self.peak_ranges = {}
-            return
-        try:
-            ranges = load_peak_ranges(manual_path, calibration=self.calibration)
-            peak_ranges: dict[float, tuple[int, int]] = {}
-            for item in ranges:
-                mz = float(item.mz)
-                left = int(item.left_bound)
-                right = int(item.right_bound)
-                if left > right:
-                    left, right = right, left
-                peak_ranges[mz] = (left, right)
-            self.peak_ranges = peak_ranges
-        except Exception:
-            self.peak_ranges = {}
+        if ps is None or not ps.active_peak_set_id:
+            return self.peak_ranges or None
+        path = resolve_active_peak_file(
+            project_root(ps), active_peak_set_id=ps.active_peak_set_id, configured_peak_file=ps.manual_peak_file,
+        )
+        peaks = load_scan_integration_peaks(path, self.calibration, spectra)
+        return {peak.mz: (peak.left_bound, peak.right_bound) for peak in peaks}
+
+    def _temperature_reference_peaks(self, temp_data):
+        spectra = [r["spectrum"] for info in temp_data.values() for r in info.get("repeats", [])]
+        ranges = self._load_peak_ranges_from_project(spectra)
+        candidates = []
+        for temp in sorted(temp_data):
+            info = temp_data[temp]
+            repeats = info.get("repeats")
+            axis = max((r["spectrum"].x for r in repeats), key=len) if repeats else None
+            candidates.append(self._detect_and_integrate_peaks(info.get("avg_data", []), ranges, axis=axis))
+        return max(candidates, key=len, default=[])
 
     def _recompute_peak_info(self) -> int:
-        peak_ranges = self.peak_ranges or None
         total_peaks = 0
-        for energy, temp_data in self.temperature_scan_data.items():
+        for temp_data in self.temperature_scan_data.values():
             if not temp_data:
                 continue
-
-            best_peak_count = -1
-            best_peaks_info = []
-            for temp in sorted(temp_data.keys()):
-                t_data = temp_data[temp].get("avg_data", [])
-                t_peaks = self._detect_and_integrate_peaks(t_data, peak_ranges)
-                t_count = len(t_peaks)
-                if t_count > best_peak_count:
-                    best_peak_count = t_count
-                    best_peaks_info = t_peaks
-
+            best_peaks_info = self._temperature_reference_peaks(temp_data)
             for info in temp_data.values():
                 info["peaks_info"] = best_peaks_info
                 info.pop("matched_species", None)
@@ -1655,7 +1630,6 @@ class MoleFractionDialog(QtWidgets.QWidget, DataFrameTableMixin):
             )
             return
 
-        self._load_peak_ranges_from_project()
         self._load_energy_folders(
             folders,
             source_label=f"项目原始目录: {root.name}",
@@ -2133,8 +2107,8 @@ class MoleFractionDialog(QtWidgets.QWidget, DataFrameTableMixin):
                 raw_data: dict[float, list] = {energy: []}
 
                 for file_path in sorted(files):
-                    with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
-                        lines = f.readlines()
+                    spectrum = read_bl03u_txt(file_path, trim_start=0)
+                    lines = spectrum.metadata_lines
 
                     temp = None
                     for line in lines[:15]:
@@ -2174,21 +2148,14 @@ class MoleFractionDialog(QtWidgets.QWidget, DataFrameTableMixin):
                     if io is None:
                         io = 100.0
 
-                    data = []
-                    start_line = min(10, len(lines))
-                    for line in lines[start_line:]:
-                        try:
-                            data.append(float(line.strip()))
-                        except ValueError:
-                            pass
-                    if len(data) < 100:
+                    if len(spectrum.y) < 100:
                         continue
 
                     raw_data[energy].append({
                         "file_path": str(file_path),
                         "filename": file_path.name,
                         "io": io,
-                        "data": data,
+                        "spectrum": spectrum,
                         "temp": temp,
                     })
 
@@ -2202,16 +2169,16 @@ class MoleFractionDialog(QtWidgets.QWidget, DataFrameTableMixin):
                     skipped_count += 1
                     continue
 
-                energy_data = self.temperature_scan_data.setdefault(float(energy), {})
+                energy_data = dict(self.temperature_scan_data.get(float(energy), {}))
                 for temp, repeats in temp_groups.items():
                     existing_repeats = list(energy_data.get(temp, {}).get("repeats", []))
                     merged_repeats = existing_repeats + list(repeats)
                     n = len(merged_repeats)
-                    max_len = max(len(r["data"]) for r in merged_repeats)
+                    max_len = max(len(r["spectrum"].y) for r in merged_repeats)
                     avg_data = np.zeros(max_len)
                     count_arr = np.zeros(max_len)
                     for r in merged_repeats:
-                        d = np.array(r["data"])
+                        d = r["spectrum"].y
                         avg_data[: len(d)] += d
                         count_arr[: len(d)] += 1
                     count_arr[count_arr == 0] = 1
@@ -2228,22 +2195,10 @@ class MoleFractionDialog(QtWidgets.QWidget, DataFrameTableMixin):
                         "peaks_info": None,
                     }
 
-                temps_list = sorted(energy_data.keys())
-                if temps_list:
-                    best_peak_count = -1
-                    best_peaks_info = None
-                    peak_ranges = self.peak_ranges or None
-                    for t in temps_list:
-                        t_data = energy_data[t]["avg_data"]
-                        t_peaks = self._detect_and_integrate_peaks(t_data, peak_ranges)
-                        t_count = len(t_peaks)
-                        if t_count > best_peak_count:
-                            best_peak_count = t_count
-                            best_peaks_info = t_peaks
-                    peaks_info = best_peaks_info if best_peaks_info is not None else []
-
-                    for temp in energy_data:
-                        energy_data[temp]["peaks_info"] = peaks_info
+                peaks_info = self._temperature_reference_peaks(energy_data)
+                for info in energy_data.values():
+                    info["peaks_info"] = peaks_info
+                self.temperature_scan_data[float(energy)] = energy_data
 
                 added_count += 1
                 added_energies.add(float(energy))
@@ -2372,13 +2327,13 @@ class MoleFractionDialog(QtWidgets.QWidget, DataFrameTableMixin):
         if hasattr(self, "ts_table_group"):
             self.ts_table_group.setChecked(self.ts_data_table.rowCount() > 0)
 
-    def _detect_and_integrate_peaks(self, data, peak_ranges=None):
+    def _detect_and_integrate_peaks(self, data, peak_ranges=None, *, axis=None):
         peaks_info = []
         data_np = np.array(data)
         if len(data_np) == 0 or np.max(data_np) == 0:
             return []
 
-        if peak_ranges:
+        if peak_ranges is not None:
             n = len(data_np)
             for mz, bounds in sorted(peak_ranges.items()):
                 start, end = bounds
@@ -2393,7 +2348,7 @@ class MoleFractionDialog(QtWidgets.QWidget, DataFrameTableMixin):
 
                 peak_idx = start + int(np.argmax(segment))
                 peak_integral = float(np.sum(segment))
-                mz_est = self._apply_mz_calibration(peak_idx + 1)
+                mz_est = self._apply_mz_calibration(axis[peak_idx] if axis is not None else peak_idx + 1)
                 exact_mz = float(mz)
                 peaks_info.append({
                     "index": peak_idx,
@@ -2464,7 +2419,7 @@ class MoleFractionDialog(QtWidgets.QWidget, DataFrameTableMixin):
         final_max_indices.sort()
 
         for pi in final_max_indices:
-            mz_est = self._apply_mz_calibration(pi + 1)
+            mz_est = self._apply_mz_calibration(axis[pi] if axis is not None else pi + 1)
             mz_rounded = round(mz_est)
 
             left_idx, right_idx = self._find_peak_bounds(pi, data)

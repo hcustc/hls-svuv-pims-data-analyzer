@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from copy import deepcopy
 import re
+from copy import deepcopy
 
 from PyQt6 import QtCore, QtGui, QtWidgets
 
@@ -10,6 +10,27 @@ from bl03u_masstool.core.config import (
     PeakDetectionConfig,
     resolve_species_database_path,
 )
+from bl03u_masstool.core.elements import COMMON_ELEMENTS
+from bl03u_masstool.core.mole_fraction import (
+    MASS_DISCRIMINATION_PRESETS,
+)
+from bl03u_masstool.core.normalization import (
+    NormalizationSettings,
+)
+from bl03u_masstool.core.project_settings import (
+    ProjectSettings,
+    load_factory_project_settings,
+)
+from bl03u_masstool.core.temperature_scan import (
+    compute_kr_expansion_factors,
+)
+from bl03u_masstool.frontends.pyqt_app.common.widgets import DataFrameTableMixin, combo_set_data
+from bl03u_masstool.frontends.pyqt_app.workers import WorkerThread
+
+try:
+    import pyqtgraph as pg
+except Exception:  # pragma: no cover - only used when optional plotting is unavailable
+    pg = None
 
 
 
@@ -79,28 +100,6 @@ class AutoSelectDoubleSpinBox(QtWidgets.QDoubleSpinBox):
             if match:
                 return float(match.group(0))
         return None
-from bl03u_masstool.core.elements import COMMON_ELEMENTS
-from bl03u_masstool.core.normalization import (
-    NormalizationSettings,
-)
-from bl03u_masstool.core.project_settings import (
-    ProjectSettings,
-    load_factory_project_settings,
-)
-from bl03u_masstool.core.temperature_scan import (
-    compute_kr_expansion_factors,
-)
-from bl03u_masstool.core.mole_fraction import (
-    MASS_DISCRIMINATION_PRESETS,
-)
-from bl03u_masstool.frontends.pyqt_app.workers import WorkerThread
-
-try:
-    import pyqtgraph as pg
-except Exception:  # pragma: no cover - only used when optional plotting is unavailable
-    pg = None
-
-from bl03u_masstool.frontends.pyqt_app.common.widgets import DataFrameTableMixin, combo_set_data
 
 
 class CommonParametersWidget(QtWidgets.QWidget, DataFrameTableMixin):
@@ -738,21 +737,13 @@ class CommonParametersWidget(QtWidgets.QWidget, DataFrameTableMixin):
         self.worker = WorkerThread(
             lambda: compute_kr_expansion_factors(
                 folder,
+                algorithm=peak_config.algorithm,
+                tof_min_snr=peak_config.tof_min_snr,
                 calibration=self.calibration,
                 kr_mz=self.settings.kr_mz,
                 manual_peak_path=self.settings.kr_calibration_peak_file or None,
                 light_source=self.settings.light_source,
-                threshold_end=peak_config.threshold_end,
-                min_intensity=peak_config.min_intensity,
                 detection_min_idx=peak_config.detection_min_idx,
-                nearby_peak_window=peak_config.nearby_peak_window,
-                duplicate_window=peak_config.duplicate_window,
-                weak_tail_early_window=peak_config.weak_tail_early_window,
-                weak_tail_late_window=peak_config.weak_tail_late_window,
-                weak_tail_ratio=peak_config.weak_tail_ratio,
-                gaussian_window_max=peak_config.gaussian_window_max,
-                gaussian_boundary_scale=peak_config.gaussian_boundary_scale,
-                boundary_padding=peak_config.boundary_padding,
             ),
             self,
         )
@@ -776,6 +767,7 @@ class CommonParametersWidget(QtWidgets.QWidget, DataFrameTableMixin):
     def on_kr_factors_ready(self, result: object) -> None:
         df = result
         import pandas as pd
+
         from bl03u_masstool.core.mole_fraction import parse_expansion_factors_from_result
         from bl03u_masstool.core.temperature_scan import group_energies_by_tolerance
 
@@ -998,6 +990,20 @@ class CommonParametersWidget(QtWidgets.QWidget, DataFrameTableMixin):
         self.mf_md_preview_table.setVisible(True)
 
 
+def _add_tof_controls(grid):
+    """Create the two settings shared by single and joint detection."""
+    start = QtWidgets.QSpinBox()
+    start.setRange(0, 10_000_000)
+    snr = QtWidgets.QDoubleSpinBox()
+    snr.setRange(0.1, 1000)
+    snr.setToolTip("单谱和多谱联合寻峰的最低匹配滤波信噪比")
+    grid.addWidget(QtWidgets.QLabel("起始数据点"), 0, 0)
+    grid.addWidget(start, 0, 1)
+    grid.addWidget(QtWidgets.QLabel("TOF 最低信噪比"), 1, 0)
+    grid.addWidget(snr, 1, 1)
+    return start, snr
+
+
 class PeakDetectionWidget(QtWidgets.QWidget):
     settings_saved = QtCore.pyqtSignal()
 
@@ -1021,105 +1027,7 @@ class PeakDetectionWidget(QtWidgets.QWidget):
         peak_layout.setHorizontalSpacing(8)
         peak_layout.setVerticalSpacing(8)
 
-        self.peak_algorithm_combo = QtWidgets.QComboBox()
-        self.peak_algorithm_combo.addItem("自适应高召回（实验）", "adaptive")
-        self.peak_algorithm_combo.addItem("Ensemble 融合检测（推荐）", "ensemble")
-        self.peak_algorithm_combo.addItem("Prominence", "prominence")
-        self.peak_algorithm_combo.addItem("传统局部极大", "legacy")
-        self.peak_algorithm_combo.addItem("CWT 小波", "cwt")
-        self.peak_algorithm_combo.setToolTip("主工作台自动寻峰使用的算法")
-        self.peak_detection_min_idx_edit = QtWidgets.QSpinBox()
-        self.peak_detection_min_idx_edit.setRange(0, 10_000_000)
-        self.peak_detection_min_idx_edit.setToolTip("自动寻峰从该数据点之后开始，避免文件头或低TOF噪声参与寻峰")
-        self.peak_threshold_end_edit = QtWidgets.QDoubleSpinBox()
-        self.peak_threshold_end_edit.setRange(0, 1_000_000)
-        self.peak_threshold_end_edit.setDecimals(3)
-        self.peak_threshold_end_edit.setToolTip("向峰两侧扩展边界时，低于该强度即认为到达峰结束")
-        self.peak_min_intensity_edit = QtWidgets.QDoubleSpinBox()
-        self.peak_min_intensity_edit.setRange(0, 1_000_000)
-        self.peak_min_intensity_edit.setDecimals(3)
-        self.peak_min_intensity_edit.setToolTip("低于该强度的局部极大值不会作为候选峰")
-        self.peak_nearby_window_edit = QtWidgets.QSpinBox()
-        self.peak_nearby_window_edit.setRange(0, 100_000)
-        self.peak_nearby_window_edit.setToolTip("该半宽范围内若已有更高峰，则当前候选峰会被抑制")
-        self.peak_duplicate_window_edit = QtWidgets.QSpinBox()
-        self.peak_duplicate_window_edit.setRange(0, 100_000)
-        self.peak_duplicate_window_edit.setToolTip("接受一个峰后，该半宽范围内的候选点会被视为同一峰")
-        self.peak_boundary_padding_edit = QtWidgets.QSpinBox()
-        self.peak_boundary_padding_edit.setRange(0, 100_000)
-        self.peak_boundary_padding_edit.setToolTip("最终卡峰边界向左右额外扩展的数据点数")
-        self.peak_weak_tail_ratio_edit = QtWidgets.QDoubleSpinBox()
-        self.peak_weak_tail_ratio_edit.setRange(0.001, 1_000_000)
-        self.peak_weak_tail_ratio_edit.setDecimals(3)
-        self.peak_weak_tail_ratio_edit.setToolTip("弱肩峰过滤倍率；值越大，越容易保留主峰后的弱峰")
-        self.peak_gaussian_window_max_edit = QtWidgets.QSpinBox()
-        self.peak_gaussian_window_max_edit.setRange(3, 100_000)
-        self.peak_gaussian_window_max_edit.setToolTip("自动高斯拟合时允许使用的最大半窗口")
-        self.peak_gaussian_boundary_scale_edit = QtWidgets.QDoubleSpinBox()
-        self.peak_gaussian_boundary_scale_edit.setRange(0.1, 100)
-        self.peak_gaussian_boundary_scale_edit.setDecimals(3)
-        self.peak_gaussian_boundary_scale_edit.setToolTip("高斯拟合成功后，以该倍数 FWHM 重新估计卡峰边界")
-        self.peak_prominence_ratio_edit = QtWidgets.QDoubleSpinBox()
-        self.peak_prominence_ratio_edit.setRange(0, 1)
-        self.peak_prominence_ratio_edit.setDecimals(6)
-        self.peak_prominence_ratio_edit.setSingleStep(0.001)
-        self.peak_prominence_ratio_edit.setToolTip("Prominence阈值占基线校正后最高峰的比例；越大越保守")
-        self.peak_smoothing_window_edit = QtWidgets.QSpinBox()
-        self.peak_smoothing_window_edit.setRange(1, 100_001)
-        self.peak_smoothing_window_edit.setToolTip("Savitzky-Golay平滑窗口，偶数会自动调为奇数")
-        self.peak_baseline_window_edit = QtWidgets.QSpinBox()
-        self.peak_baseline_window_edit.setRange(3, 1_000_001)
-        self.peak_baseline_window_edit.setToolTip("滚动百分位基线窗口，通常应大于峰宽")
-        self.peak_baseline_percentile_edit = QtWidgets.QDoubleSpinBox()
-        self.peak_baseline_percentile_edit.setRange(0, 100)
-        self.peak_baseline_percentile_edit.setDecimals(2)
-        self.peak_baseline_percentile_edit.setToolTip("滚动基线使用的百分位数")
-        self.peak_min_peak_width_edit = QtWidgets.QSpinBox()
-        self.peak_min_peak_width_edit.setRange(1, 1_000_000)
-        self.peak_min_peak_width_edit.setToolTip("Prominence/CWT允许的最小峰宽")
-        self.peak_max_peak_width_edit = QtWidgets.QSpinBox()
-        self.peak_max_peak_width_edit.setRange(1, 1_000_000)
-        self.peak_max_peak_width_edit.setToolTip("Prominence/CWT允许的最大峰宽")
-
-        peak_layout.addWidget(QtWidgets.QLabel("寻峰算法"), 0, 0)
-        peak_layout.addWidget(self.peak_algorithm_combo, 0, 1)
-        peak_layout.addWidget(QtWidgets.QLabel("寻峰起始索引"), 0, 2)
-        peak_layout.addWidget(self.peak_detection_min_idx_edit, 0, 3)
-        peak_layout.addWidget(QtWidgets.QLabel("最小峰强度"), 0, 4)
-        peak_layout.addWidget(self.peak_min_intensity_edit, 0, 5)
-        peak_layout.addWidget(QtWidgets.QLabel("峰结束阈值"), 1, 0)
-        peak_layout.addWidget(self.peak_threshold_end_edit, 1, 1)
-        peak_layout.addWidget(QtWidgets.QLabel("Prominence比例"), 1, 2)
-        peak_layout.addWidget(self.peak_prominence_ratio_edit, 1, 3)
-        peak_layout.addWidget(QtWidgets.QLabel("平滑窗口"), 1, 4)
-        peak_layout.addWidget(self.peak_smoothing_window_edit, 1, 5)
-        peak_layout.addWidget(QtWidgets.QLabel("邻峰抑制半宽"), 2, 0)
-        peak_layout.addWidget(self.peak_nearby_window_edit, 2, 1)
-        peak_layout.addWidget(QtWidgets.QLabel("重复峰排除半宽"), 2, 2)
-        peak_layout.addWidget(self.peak_duplicate_window_edit, 2, 3)
-        peak_layout.addWidget(QtWidgets.QLabel("边界外扩点数"), 2, 4)
-        peak_layout.addWidget(self.peak_boundary_padding_edit, 2, 5)
-        peak_layout.addWidget(QtWidgets.QLabel("弱肩峰过滤倍率"), 3, 0)
-        peak_layout.addWidget(self.peak_weak_tail_ratio_edit, 3, 1)
-        peak_layout.addWidget(QtWidgets.QLabel("高斯窗口上限"), 3, 2)
-        peak_layout.addWidget(self.peak_gaussian_window_max_edit, 3, 3)
-        peak_layout.addWidget(QtWidgets.QLabel("高斯边界倍数"), 3, 4)
-        peak_layout.addWidget(self.peak_gaussian_boundary_scale_edit, 3, 5)
-        peak_layout.addWidget(QtWidgets.QLabel("基线窗口"), 4, 0)
-        peak_layout.addWidget(self.peak_baseline_window_edit, 4, 1)
-        peak_layout.addWidget(QtWidgets.QLabel("基线百分位"), 4, 2)
-        peak_layout.addWidget(self.peak_baseline_percentile_edit, 4, 3)
-        peak_layout.addWidget(QtWidgets.QLabel("峰宽范围"), 4, 4)
-        width_grp = QtWidgets.QWidget()
-        width_lay = QtWidgets.QHBoxLayout(width_grp)
-        width_lay.setContentsMargins(0, 0, 0, 0)
-        width_lay.setSpacing(4)
-        width_lay.addWidget(self.peak_min_peak_width_edit)
-        width_lay.addWidget(QtWidgets.QLabel("~"))
-        width_lay.addWidget(self.peak_max_peak_width_edit)
-        peak_layout.addWidget(width_grp, 4, 5)
-        for col in (1, 3, 5):
-            peak_layout.setColumnStretch(col, 1)
+        self.peak_detection_min_idx_edit, self.tof_snr_edit = _add_tof_controls(peak_layout)
         layout.addWidget(peak_group)
         layout.addStretch()
 
@@ -1148,22 +1056,8 @@ class PeakDetectionWidget(QtWidgets.QWidget):
         else:
             config = self.peak_detection
 
-        combo_set_data(self.peak_algorithm_combo, config.algorithm)
         self.peak_detection_min_idx_edit.setValue(config.detection_min_idx)
-        self.peak_threshold_end_edit.setValue(config.threshold_end)
-        self.peak_min_intensity_edit.setValue(config.min_intensity)
-        self.peak_nearby_window_edit.setValue(config.nearby_peak_window)
-        self.peak_duplicate_window_edit.setValue(config.duplicate_window)
-        self.peak_boundary_padding_edit.setValue(config.boundary_padding)
-        self.peak_weak_tail_ratio_edit.setValue(config.weak_tail_ratio)
-        self.peak_gaussian_window_max_edit.setValue(config.gaussian_window_max)
-        self.peak_gaussian_boundary_scale_edit.setValue(config.gaussian_boundary_scale)
-        self.peak_prominence_ratio_edit.setValue(config.prominence_ratio)
-        self.peak_smoothing_window_edit.setValue(config.smoothing_window)
-        self.peak_baseline_window_edit.setValue(config.baseline_window)
-        self.peak_baseline_percentile_edit.setValue(config.baseline_percentile)
-        self.peak_min_peak_width_edit.setValue(config.min_peak_width)
-        self.peak_max_peak_width_edit.setValue(config.max_peak_width)
+        self.tof_snr_edit.setValue(config.tof_min_snr)
 
     def set_project_settings(self, project_settings: ProjectSettings) -> None:
         """Set the project settings reference for parameter synchronization."""
@@ -1177,44 +1071,14 @@ class PeakDetectionWidget(QtWidgets.QWidget):
         if project_settings is not None:
             self.project_settings = project_settings
         self.peak_detection = PeakDetectionConfig(
-            algorithm=str(self.peak_algorithm_combo.currentData()),
+            tof_min_snr=self.tof_snr_edit.value(),
             detection_min_idx=self.peak_detection_min_idx_edit.value(),
-            threshold_end=self.peak_threshold_end_edit.value(),
-            min_intensity=self.peak_min_intensity_edit.value(),
-            nearby_peak_window=self.peak_nearby_window_edit.value(),
-            duplicate_window=self.peak_duplicate_window_edit.value(),
-            weak_tail_early_window=self.peak_detection.weak_tail_early_window,
-            weak_tail_late_window=self.peak_detection.weak_tail_late_window,
-            weak_tail_ratio=self.peak_weak_tail_ratio_edit.value(),
-            gaussian_window_max=self.peak_gaussian_window_max_edit.value(),
-            gaussian_boundary_scale=self.peak_gaussian_boundary_scale_edit.value(),
-            boundary_padding=self.peak_boundary_padding_edit.value(),
-            prominence_ratio=self.peak_prominence_ratio_edit.value(),
-            smoothing_window=self.peak_smoothing_window_edit.value(),
-            smoothing_poly_order=self.peak_detection.smoothing_poly_order,
-            baseline_window=self.peak_baseline_window_edit.value(),
-            baseline_percentile=self.peak_baseline_percentile_edit.value(),
-            min_peak_width=self.peak_min_peak_width_edit.value(),
-            max_peak_width=max(self.peak_min_peak_width_edit.value(), self.peak_max_peak_width_edit.value()),
         )
         # 保存到ProjectSettings
         if target:
             target.peak_algorithm = self.peak_detection.algorithm
+            target.tof_min_snr = self.peak_detection.tof_min_snr
             target.detection_min_idx = self.peak_detection.detection_min_idx
-            target.threshold_end = self.peak_detection.threshold_end
-            target.min_intensity = self.peak_detection.min_intensity
-            target.nearby_peak_window = self.peak_detection.nearby_peak_window
-            target.duplicate_window = self.peak_detection.duplicate_window
-            target.weak_tail_ratio = self.peak_detection.weak_tail_ratio
-            target.gaussian_window_max = self.peak_detection.gaussian_window_max
-            target.gaussian_boundary_scale = self.peak_detection.gaussian_boundary_scale
-            target.boundary_padding = self.peak_detection.boundary_padding
-            target.prominence_ratio = self.peak_detection.prominence_ratio
-            target.smoothing_window = self.peak_detection.smoothing_window
-            target.baseline_window = self.peak_detection.baseline_window
-            target.baseline_percentile = self.peak_detection.baseline_percentile
-            target.min_peak_width = self.peak_detection.min_peak_width
-            target.max_peak_width = self.peak_detection.max_peak_width
 
     def save_settings(self):
         self.apply_to_settings()
@@ -1236,7 +1100,7 @@ class FunctionDefaultsWidget(QtWidgets.QWidget):
     """集成寻峰参数和功能默认参数的统一 Widget。
 
     包含内容：
-    - 寻峰参数（自动寻峰算法、边界检测等）
+    - 寻峰参数（起始数据点、最低信噪比）
     - PIE 分析、温度扫描、PICS 计算、摩尔分数等功能的默认参数
     """
     settings_saved = QtCore.pyqtSignal()
@@ -1349,86 +1213,7 @@ class FunctionDefaultsWidget(QtWidgets.QWidget):
         peak_layout.setHorizontalSpacing(8)
         peak_layout.setVerticalSpacing(8)
 
-        self.peak_algorithm_combo = QtWidgets.QComboBox()
-        self.peak_algorithm_combo.addItem("自适应高召回（实验）", "adaptive")
-        self.peak_algorithm_combo.addItem("Ensemble 融合检测（推荐）", "ensemble")
-        self.peak_algorithm_combo.addItem("Prominence", "prominence")
-        self.peak_algorithm_combo.addItem("传统局部极大", "legacy")
-        self.peak_algorithm_combo.addItem("CWT 小波", "cwt")
-        self.peak_algorithm_combo.setToolTip("主工作台自动寻峰使用的算法")
-
-        self.peak_detection_min_idx_edit = QtWidgets.QSpinBox()
-        self.peak_detection_min_idx_edit.setRange(0, 10_000_000)
-        self.peak_detection_min_idx_edit.setToolTip("自动寻峰从该数据点之后开始，避免文件头或低TOF噪声参与寻峰")
-
-        self.peak_threshold_end_edit = QtWidgets.QDoubleSpinBox()
-        self.peak_threshold_end_edit.setRange(0, 1_000_000)
-        self.peak_threshold_end_edit.setDecimals(3)
-        self.peak_threshold_end_edit.setToolTip("向峰两侧扩展边界时，低于该强度即认为到达峰结束")
-
-        self.peak_min_intensity_edit = QtWidgets.QDoubleSpinBox()
-        self.peak_min_intensity_edit.setRange(0, 1_000_000)
-        self.peak_min_intensity_edit.setDecimals(3)
-        self.peak_min_intensity_edit.setToolTip("低于该强度的局部极大值不会作为候选峰")
-
-        self.peak_nearby_window_edit = QtWidgets.QSpinBox()
-        self.peak_nearby_window_edit.setRange(0, 100_000)
-        self.peak_nearby_window_edit.setToolTip("该半宽范围内若已有更高峰，则当前候选峰会被抑制")
-
-        self.peak_duplicate_window_edit = QtWidgets.QSpinBox()
-        self.peak_duplicate_window_edit.setRange(0, 100_000)
-        self.peak_duplicate_window_edit.setToolTip("接受一个峰后，该半宽范围内的候选点会被视为同一峰")
-
-        self.peak_boundary_padding_edit = QtWidgets.QSpinBox()
-        self.peak_boundary_padding_edit.setRange(0, 100_000)
-        self.peak_boundary_padding_edit.setToolTip("最终卡峰边界向左右额外扩展的数据点数")
-
-        self.peak_weak_tail_ratio_edit = QtWidgets.QDoubleSpinBox()
-        self.peak_weak_tail_ratio_edit.setRange(0.001, 1_000_000)
-        self.peak_weak_tail_ratio_edit.setDecimals(3)
-        self.peak_weak_tail_ratio_edit.setToolTip("弱肩峰过滤倍率；值越大，越容易保留主峰后的弱峰")
-
-        self.peak_gaussian_window_max_edit = QtWidgets.QSpinBox()
-        self.peak_gaussian_window_max_edit.setRange(3, 100_000)
-        self.peak_gaussian_window_max_edit.setToolTip("自动高斯拟合时允许使用的最大半窗口")
-
-        self.peak_gaussian_boundary_scale_edit = QtWidgets.QDoubleSpinBox()
-        self.peak_gaussian_boundary_scale_edit.setRange(0.1, 100)
-        self.peak_gaussian_boundary_scale_edit.setDecimals(3)
-        self.peak_gaussian_boundary_scale_edit.setToolTip("高斯拟合成功后，以该倍数 FWHM 重新估计卡峰边界")
-
-        row = 0
-        peak_layout.addWidget(QtWidgets.QLabel("寻峰算法"), row, 0)
-        peak_layout.addWidget(self.peak_algorithm_combo, row, 1)
-        peak_layout.addWidget(QtWidgets.QLabel("起始 TOF 索引"), row, 2)
-        peak_layout.addWidget(self.peak_detection_min_idx_edit, row, 3)
-
-        row += 1
-        peak_layout.addWidget(QtWidgets.QLabel("峰结束阈值"), row, 0)
-        peak_layout.addWidget(self.peak_threshold_end_edit, row, 1)
-        peak_layout.addWidget(QtWidgets.QLabel("最小峰强度"), row, 2)
-        peak_layout.addWidget(self.peak_min_intensity_edit, row, 3)
-
-        row += 1
-        peak_layout.addWidget(QtWidgets.QLabel("邻近峰抑制窗口"), row, 0)
-        peak_layout.addWidget(self.peak_nearby_window_edit, row, 1)
-        peak_layout.addWidget(QtWidgets.QLabel("同峰合并窗口"), row, 2)
-        peak_layout.addWidget(self.peak_duplicate_window_edit, row, 3)
-
-        row += 1
-        peak_layout.addWidget(QtWidgets.QLabel("边界扩展点数"), row, 0)
-        peak_layout.addWidget(self.peak_boundary_padding_edit, row, 1)
-        peak_layout.addWidget(QtWidgets.QLabel("弱肩峰保留倍率"), row, 2)
-        peak_layout.addWidget(self.peak_weak_tail_ratio_edit, row, 3)
-
-        row += 1
-        peak_layout.addWidget(QtWidgets.QLabel("高斯最大半窗"), row, 0)
-        peak_layout.addWidget(self.peak_gaussian_window_max_edit, row, 1)
-        peak_layout.addWidget(QtWidgets.QLabel("高斯边界倍数"), row, 2)
-        peak_layout.addWidget(self.peak_gaussian_boundary_scale_edit, row, 3)
-
-        peak_layout.setColumnStretch(1, 1)
-        peak_layout.setColumnStretch(3, 1)
+        self.peak_detection_min_idx_edit, self.tof_snr_edit = _add_tof_controls(peak_layout)
         layout.addWidget(peak_group)
 
         layout.addStretch(1)
@@ -1776,16 +1561,8 @@ class FunctionDefaultsWidget(QtWidgets.QWidget):
             self.peak_detection = self.project_settings.to_peak_detection_config()
         ps = self.project_settings or ProjectSettings()
 
-        combo_set_data(self.peak_algorithm_combo, self.peak_detection.algorithm)
         self.peak_detection_min_idx_edit.setValue(self.peak_detection.detection_min_idx)
-        self.peak_threshold_end_edit.setValue(self.peak_detection.threshold_end)
-        self.peak_min_intensity_edit.setValue(self.peak_detection.min_intensity)
-        self.peak_nearby_window_edit.setValue(self.peak_detection.nearby_peak_window)
-        self.peak_duplicate_window_edit.setValue(self.peak_detection.duplicate_window)
-        self.peak_boundary_padding_edit.setValue(self.peak_detection.boundary_padding)
-        self.peak_weak_tail_ratio_edit.setValue(self.peak_detection.weak_tail_ratio)
-        self.peak_gaussian_window_max_edit.setValue(self.peak_detection.gaussian_window_max)
-        self.peak_gaussian_boundary_scale_edit.setValue(self.peak_detection.gaussian_boundary_scale)
+        self.tof_snr_edit.setValue(self.peak_detection.tof_min_snr)
         combo_set_data(self.temp_peak_source_combo, ps.temp_peak_source)
         combo_set_data(self.temp_reference_mode_combo, ps.temp_reference_mode)
         self.temperature_photon_check.setChecked(
@@ -1854,60 +1631,15 @@ class FunctionDefaultsWidget(QtWidgets.QWidget):
         if project_settings is not None:
             self.project_settings = project_settings
         self.peak_detection = PeakDetectionConfig(
-            algorithm=str(self.peak_algorithm_combo.currentData()),
+            tof_min_snr=self.tof_snr_edit.value(),
             detection_min_idx=self.peak_detection_min_idx_edit.value(),
-            threshold_end=self.peak_threshold_end_edit.value(),
-            min_intensity=self.peak_min_intensity_edit.value(),
-            nearby_peak_window=self.peak_nearby_window_edit.value(),
-            duplicate_window=self.peak_duplicate_window_edit.value(),
-            weak_tail_early_window=self.peak_detection.weak_tail_early_window,
-            weak_tail_late_window=self.peak_detection.weak_tail_late_window,
-            weak_tail_ratio=self.peak_weak_tail_ratio_edit.value(),
-            gaussian_window_max=self.peak_gaussian_window_max_edit.value(),
-            gaussian_boundary_scale=self.peak_gaussian_boundary_scale_edit.value(),
-            boundary_padding=self.peak_boundary_padding_edit.value(),
-            prominence_ratio=self.peak_detection.prominence_ratio,
-            smoothing_window=self.peak_detection.smoothing_window,
-            smoothing_poly_order=self.peak_detection.smoothing_poly_order,
-            baseline_window=self.peak_detection.baseline_window,
-            baseline_percentile=self.peak_detection.baseline_percentile,
-            min_peak_width=self.peak_detection.min_peak_width,
-            max_peak_width=self.peak_detection.max_peak_width,
-            cwt_snr_threshold=self.peak_detection.cwt_snr_threshold,
-            cwt_wavelet_max_width=self.peak_detection.cwt_wavelet_max_width,
-            weak_tail_cutoff_idx=self.peak_detection.weak_tail_cutoff_idx,
-            vote_threshold=self.peak_detection.vote_threshold,
-            min_intensity_for_single_vote=self.peak_detection.min_intensity_for_single_vote,
-            mz_tolerance=self.peak_detection.mz_tolerance,
         )
         if target is None:
             return
 
         target.peak_algorithm = self.peak_detection.algorithm
+        target.tof_min_snr = self.peak_detection.tof_min_snr
         target.detection_min_idx = self.peak_detection.detection_min_idx
-        target.threshold_end = self.peak_detection.threshold_end
-        target.min_intensity = self.peak_detection.min_intensity
-        target.nearby_peak_window = self.peak_detection.nearby_peak_window
-        target.duplicate_window = self.peak_detection.duplicate_window
-        target.weak_tail_early_window = self.peak_detection.weak_tail_early_window
-        target.weak_tail_late_window = self.peak_detection.weak_tail_late_window
-        target.weak_tail_ratio = self.peak_detection.weak_tail_ratio
-        target.gaussian_window_max = self.peak_detection.gaussian_window_max
-        target.gaussian_boundary_scale = self.peak_detection.gaussian_boundary_scale
-        target.boundary_padding = self.peak_detection.boundary_padding
-        target.prominence_ratio = self.peak_detection.prominence_ratio
-        target.smoothing_window = self.peak_detection.smoothing_window
-        target.smoothing_poly_order = self.peak_detection.smoothing_poly_order
-        target.baseline_window = self.peak_detection.baseline_window
-        target.baseline_percentile = self.peak_detection.baseline_percentile
-        target.min_peak_width = self.peak_detection.min_peak_width
-        target.max_peak_width = self.peak_detection.max_peak_width
-        target.cwt_snr_threshold = self.peak_detection.cwt_snr_threshold
-        target.cwt_wavelet_max_width = self.peak_detection.cwt_wavelet_max_width
-        target.weak_tail_cutoff_idx = self.peak_detection.weak_tail_cutoff_idx
-        target.vote_threshold = self.peak_detection.vote_threshold
-        target.min_intensity_for_single_vote = self.peak_detection.min_intensity_for_single_vote
-        target.mz_tolerance = self.peak_detection.mz_tolerance
         target.temp_reference_mode = str(self.temp_reference_mode_combo.currentData())
         target.temperature_photon_normalize = self.temperature_photon_check.isChecked()
         target.temperature_kr_correct = (
