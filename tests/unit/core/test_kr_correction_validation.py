@@ -134,7 +134,7 @@ def test_kr_correction_validates_entire_supplied_table_before_mapping(factors):
     pd.testing.assert_frame_equal(rows, original)
 
 
-def test_kr_correction_does_not_hide_nan_reference_in_replicate_sum():
+def test_kr_correction_does_not_hide_nan_reference_in_replicate_mean():
     rows = _signal_rows()
     invalid_replicate = rows.iloc[[0]].copy()
     invalid_replicate["photon_normalized_area"] = np.nan
@@ -235,3 +235,22 @@ def test_public_temperature_paths_reject_zero_kr_reference(tmp_path, entry):
     with pytest.raises(ValueError) as error:
         entry(scan, manual_peak_path=peaks, integration_method="sum_counts", **kwargs)
     assert "500" in str(error.value) and "84" in str(error.value)
+
+
+@pytest.mark.parametrize("multi_energy", [False, True])
+def test_kr_reference_uses_mean_per_energy_and_temperature(multi_energy):
+    low = _signal_rows().query("mz == 84").copy()
+    repeat = low.iloc[[0]].copy()
+    repeat["photon_normalized_area"] = 30.0
+    frames = [low, repeat]
+    if multi_energy:
+        frames.append(_signal_rows((50, 150)).query("mz == 84").assign(photon_energy=14))
+    rows = pd.concat(frames, ignore_index=True)
+    if not multi_energy:
+        rows = rows.drop(columns="photon_energy")
+
+    calibration = _build_kr_expansion_factor_table(rows)
+    assert calibration["kr_signal"].tolist() == ([20, 20, 50, 150] if multi_energy else [20, 20])
+    assert calibration["expansion_lambda"].tolist() == ([1, 1, 1, 3] if multi_energy else [1, 1])
+    corrected = _correct(rows)
+    assert corrected["expansion_lambda"].tolist() == ([1, 1, 1, 1, 3] if multi_energy else [1, 1, 1])

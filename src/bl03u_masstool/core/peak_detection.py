@@ -395,6 +395,7 @@ def detect_peaks_in_range(
 ) -> list[Peak]:
     """Detect peaks using the BL03U local-maxima and Gaussian-boundary logic."""
     data = np.asarray(list(y_data), dtype=float)
+    data = np.nan_to_num(data, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
     if data.size == 0 or np.max(data) == 0:
         return []
 
@@ -413,7 +414,7 @@ def detect_peaks_in_range(
     boundary_padding = max(0, int(boundary_padding))
 
     local_max_indices: list[int] = []
-    for idx in range(detection_start, end_idx - 1):
+    for idx in range(max(1, detection_start), end_idx - 1):
         if data[idx] > min_intensity and data[idx] >= data[idx - 1] and data[idx] >= data[idx + 1]:
             local_max_indices.append(idx)
     local_max_indices.sort(key=lambda item: -data[item])

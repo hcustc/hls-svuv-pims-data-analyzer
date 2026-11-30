@@ -310,3 +310,20 @@ def test_formula_derived_isotope_qc_reports_pass_and_fail():
     failed = evaluate_isotope_qc_pairs(matrix, pair)
     assert failed.iloc[0]["status"] == "fail"
     assert failed.iloc[0]["relative_error"] == pytest.approx(1.0)
+
+
+def test_labeled_carbon_does_not_contribute_a_natural_carbon_satellite():
+    pattern = nominal_isotope_pattern("[13C]H4")
+    assert pattern[0] == 1
+    assert pattern[1] == pytest.approx(4 * 0.000115 / 0.999885)
+
+
+def test_curve_matrix_checks_track_collisions_only_on_finite_in_range_rows():
+    data = pd.DataFrame({
+        "temperature": [400, 400, 400, np.inf, 400, 400, 500, 500],
+        "mz": [12, 10, 10, 12, np.inf, 12, 20, 20],
+        "area": [5, 1, 2, 3, 0, -np.inf, 1, 2],
+        "peak_track": [0, 0, 1, 1, 2, 3, 0, 1],
+    })
+    matrix = prepare_curve_matrix(data, axis_column="temperature", intensity_column="area", mz_min=11, mz_max=13)
+    assert matrix.to_dict() == {12: {400: 5}}

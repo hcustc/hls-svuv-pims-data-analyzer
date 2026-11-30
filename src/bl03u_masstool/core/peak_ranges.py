@@ -118,7 +118,7 @@ def _load_yaml_records(path: Path) -> list[dict[str, Any]]:
 def _normalize_record(record: dict[str, Any]) -> dict[str, Any]:
     normalized: dict[str, Any] = {}
     for key, value in record.items():
-        if pd.isna(value):
+        if not pd.api.types.is_scalar(value) or pd.isna(value):
             continue
         compact_key = _normalize_column_key(key)
         for canonical, aliases in COLUMN_ALIASES.items():

@@ -105,6 +105,8 @@ def save_mole_fraction_settings(
 
 
 def calc_mass_discrimination(molecular_weight: float, exponent: float = 0.77897) -> float:
+    if not np.isfinite(molecular_weight) or molecular_weight <= 0:
+        raise ValueError("molecular_weight must be positive and finite")
     return float((molecular_weight / 30.0) ** exponent)
 
 
@@ -441,6 +443,7 @@ def calc_parent_mole_fraction(
     *,
     reference_temperature: float | None = None,
     parent_initial_mf: float = 0.002,
+    energy: float | None = None,
     expansion_coefficients: dict[float, float] | None = None,
 ) -> dict[float, float]:
     if not signal_data:
@@ -452,14 +455,49 @@ def calc_parent_mole_fraction(
     T0 = reference_temperature
     X_T0 = parent_initial_mf
     S_T0 = signal_data.get(T0, 0)
-    lambda_T0 = get_expansion_coefficient(T0, expansion_coefficients)
-    if S_T0 == 0:
+    lambda_T0 = get_expansion_coefficient_for_energy(T0, energy, expansion_coefficients)
+    if S_T0 <= 0 or not np.isfinite(lambda_T0) or lambda_T0 <= 0:
         return {}
     results: dict[float, float] = {}
     for T, S_T in signal_data.items():
-        lambda_T = get_expansion_coefficient(T, expansion_coefficients)
+        lambda_T = get_expansion_coefficient_for_energy(T, energy, expansion_coefficients)
+        if not np.isfinite(lambda_T) or lambda_T <= 0:
+            continue
         X_T = X_T0 * (S_T / S_T0) * (lambda_T0 / lambda_T)
         results[T] = max(0.0, float(X_T))
+    return results
+
+
+def _reference_mole_fractions(
+    signal_data: dict[float, float],
+    ref_signal_data: dict[float, float],
+    *,
+    ref_mf_at_tm: float,
+    reference_temperature: float | None,
+    sigma_i: float,
+    sigma_ref: float,
+    D_i: float,
+    D_ref: float,
+    expansion_coefficients: dict,
+    energy: float,
+    ref_energy: float,
+) -> dict[float, float]:
+    """Use S_ref(T_M) with X_ref(T_M), correcting once for expansion from T_M to T."""
+    response_factors = (sigma_i, sigma_ref, D_i, D_ref)
+    if not ref_signal_data or not all(np.isfinite(v) and v > 0 for v in response_factors):
+        return {}
+    T_M = reference_temperature if reference_temperature is not None else max(ref_signal_data)
+    S_ref_TM = ref_signal_data.get(T_M, 0.0)
+    lambda_TM = get_expansion_coefficient_for_energy(T_M, ref_energy, expansion_coefficients)
+    if S_ref_TM <= 0 or not np.isfinite(lambda_TM) or lambda_TM <= 0:
+        return {}
+    results = {}
+    for T, S_i in signal_data.items():
+        lambda_T = get_expansion_coefficient_for_energy(T, energy, expansion_coefficients)
+        if not np.isfinite(lambda_T) or lambda_T <= 0:
+            continue
+        X_i = ref_mf_at_tm * (S_i / S_ref_TM) * (sigma_ref / sigma_i) * (D_ref / D_i) * (lambda_TM / lambda_T)
+        results[T] = max(0.0, float(X_i))
     return results
 
 
@@ -481,7 +519,7 @@ def calc_product_mole_fraction(
     database: list[dict] | None = None,
     mz_index: dict[int, list[int]] | None = None,
 ) -> dict[float, float]:
-    if not signal_data:
+    if not signal_data or not ref_signal_data:
         return {}
     if expansion_coefficients is None:
         expansion_coefficients = {}
@@ -496,33 +534,13 @@ def calc_product_mole_fraction(
     sigma_i = _get_cross_section_from_db(database, mz_index, species_name, species_mz, energy)
     sigma_A = _get_cross_section_from_db(database, mz_index, ref_species_name, ref_mz, energy)
 
-    if sigma_i == 0:
-        return {}
-
-    T_M = reference_temperature
-    if T_M is None:
-        T_M = max(signal_data.keys())
-    if T_M is None:
-        return {}
-    lambda_TM = get_expansion_coefficient(T_M, expansion_coefficients)
-
-    if ref_signal_data is not None and ref_signal_data:
-        S_A_TM = ref_signal_data.get(T_M, 0)
-        if S_A_TM == 0:
-            return {}
-        results: dict[float, float] = {}
-        for T, S_i in signal_data.items():
-            lambda_T = get_expansion_coefficient(T, expansion_coefficients)
-            X_i = ref_mf_at_tm * (S_i / S_A_TM) * (sigma_A / sigma_i) * (D_A / D_i) * (lambda_TM / lambda_T)
-            results[T] = max(0.0, float(X_i))
-        return results
-
-    results = {}
-    for T, S_i in signal_data.items():
-        lambda_T = get_expansion_coefficient(T, expansion_coefficients)
-        X_i = ref_mf_at_tm * (S_i / sigma_i) * (sigma_A / 1.0) * (D_A / D_i) * (lambda_TM / lambda_T)
-        results[T] = max(0.0, float(X_i))
-    return results
+    T_M = reference_temperature if reference_temperature is not None else max(signal_data)
+    return _reference_mole_fractions(
+        signal_data, ref_signal_data,
+        ref_mf_at_tm=ref_mf_at_tm, reference_temperature=T_M,
+        sigma_i=sigma_i, sigma_ref=sigma_A, D_i=D_i, D_ref=D_A,
+        expansion_coefficients=expansion_coefficients, energy=energy, ref_energy=energy,
+    )
 
 
 def calc_isomeric_separation(
@@ -532,29 +550,37 @@ def calc_isomeric_separation(
     *,
     expansion_coefficients: dict[float, float] | None = None,
 ) -> dict[str, dict[float, float]]:
-    if expansion_coefficients is None:
-        expansion_coefficients = {}
-    common_temps = sorted(set(signal_low.keys()) & set(signal_high.keys()))
+    """Estimate each isomer's contribution to the measured high-energy signal."""
+    if not species_list:
+        return {}
+    common_temps = sorted(signal_low.keys() & signal_high.keys())
     if not common_temps:
         return {}
 
+    low = np.array([max(0.0, spec.get("sigma_low", 0.0)) for spec in species_list])
+    high = np.array([max(0.0, spec.get("sigma_high", 0.0)) for spec in species_list])
+    low_ie = low > 0
+    total_low = low.sum()
+    residual_weights = np.where(low_ie, 0.0, high)
+    total_residual_weight = residual_weights.sum()
+    if total_residual_weight > 0:
+        residual_weights /= total_residual_weight
+    elif not low_ie.any():
+        residual_weights.fill(1.0 / len(species_list))
+
     results: dict[str, dict[float, float]] = {spec["name"]: {} for spec in species_list}
-
     for temp in common_temps:
-        S_high = signal_high[temp]
-        total_sigma_high = sum(spec.get("sigma_high", 0) for spec in species_list)
-        total_sigma_low = sum(spec.get("sigma_low", 0) for spec in species_list)
-
-        if total_sigma_low > 0 and total_sigma_high > 0:
-            for spec in species_list:
-                ratio = spec["sigma_low"] / total_sigma_low
-                contrib = S_high * ratio * (spec["sigma_high"] / spec["sigma_low"]) if spec["sigma_low"] > 0 else 0
-                results[spec["name"]][temp] = float(contrib)
-        else:
-            per_species = S_high / len(species_list)
-            for spec in species_list:
-                results[spec["name"]][temp] = float(per_species)
-
+        S_high = max(0.0, signal_high[temp])
+        contributions = np.zeros(len(species_list))
+        if total_low > 0:
+            # S_low * (sigma_low / total_low) * (sigma_high / sigma_low).
+            contributions[low_ie] = max(0.0, signal_low[temp]) * high[low_ie] / total_low
+            predicted = contributions.sum()
+            if predicted > S_high:
+                contributions *= S_high / predicted
+        contributions += max(0.0, S_high - contributions.sum()) * residual_weights
+        for spec, value in zip(species_list, contributions):
+            results[spec["name"]][temp] = float(value)
     return results
 
 
@@ -622,8 +648,9 @@ def extract_signal_from_temperature_curves(
         by_energy = curve.get("by_energy") or curve.get("energy_curves")
         if isinstance(by_energy, dict):
             nested_curve = by_energy.get(energy)
-            if nested_curve is not None:
-                return extract_signal_from_temperature_curves({mz: nested_curve}, mz)
+            if nested_curve is None:
+                return {}
+            return extract_signal_from_temperature_curves({mz: nested_curve}, mz)
     temps = curve.get("temperatures", [])
     areas = curve.get("areas", [])
     if len(temps) != len(areas):
@@ -646,17 +673,18 @@ def compute_all_mole_fractions(
     if product_species is None:
         product_species = []
 
-    expansion_coefficients = calc_expansion_coefficients(settings.kr_data)
+    expansion_coefficients = settings.expansion_factors or calc_expansion_coefficients(settings.kr_data)
 
     curves = build_temperature_curves(temperature_scan_df)
 
     parent_signal = extract_signal_from_temperature_curves(
-        curves, settings.parent_mz
+        curves, settings.parent_mz, energy=settings.photon_energy
     )
     parent_mf = calc_parent_mole_fraction(
         parent_signal,
         reference_temperature=settings.reference_temperature,
         parent_initial_mf=settings.parent_initial_mf,
+        energy=settings.photon_energy,
         expansion_coefficients=expansion_coefficients,
     )
 
@@ -665,7 +693,7 @@ def compute_all_mole_fractions(
         all_results[f"parent_mz{settings.parent_mz}"] = parent_mf
 
     ref_signal = extract_signal_from_temperature_curves(
-        curves, settings.reference_species_mz or settings.parent_mz
+        curves, settings.reference_species_mz or settings.parent_mz, energy=settings.photon_energy
     )
 
     for prod in product_species:
@@ -689,7 +717,7 @@ def compute_all_mole_fractions(
                 prod_mw = float(prod_mz)
         prod_mw = float(prod_mw)
 
-        prod_signal = extract_signal_from_temperature_curves(curves, prod_signal_mz)
+        prod_signal = extract_signal_from_temperature_curves(curves, prod_signal_mz, energy=settings.photon_energy)
 
         prod_mf = calc_product_mole_fraction(
             prod_signal,
@@ -796,16 +824,18 @@ class MoleFractionCalculator:
                             ie = float(str(ie_raw).strip())
                         except ValueError:
                             pass
-                    energy_values: list[float] = []
+                    energy_columns: list[tuple[int, float]] = []
                     for j in range(6, n_cols):
                         energy_raw = df.iloc[header_row, j]
                         if pd.isna(energy_raw):
                             continue
                         try:
-                            energy_values.append(float(str(energy_raw).strip()))
+                            energy = float(str(energy_raw).strip())
+                            if np.isfinite(energy):
+                                energy_columns.append((j, energy))
                         except ValueError:
                             continue
-                    if not energy_values:
+                    if not energy_columns:
                         i += 1
                         continue
                     species_name = (
@@ -821,10 +851,8 @@ class MoleFractionCalculator:
                     if smiles == "nan":
                         smiles = ""
                     cross_sections: list[float] = []
-                    for j in range(6, n_cols):
-                        if j - 6 >= len(energy_values):
-                            break
-                        cs_raw = df.iloc[data_row, j]
+                    for col_idx, _ in energy_columns:
+                        cs_raw = df.iloc[data_row, col_idx]
                         if pd.isna(cs_raw):
                             cross_sections.append(0.0)
                         else:
@@ -840,7 +868,7 @@ class MoleFractionCalculator:
                                 "species": species_name,
                                 "ie": ie,
                                 "smiles": smiles,
-                                "energies": np.array(energy_values, dtype=np.float32),
+                                "energies": np.array([energy for _, energy in energy_columns], dtype=np.float32),
                                 "cross_sections": np.array(
                                     cross_sections, dtype=np.float32
                                 ),
@@ -873,7 +901,7 @@ class MoleFractionCalculator:
     def calc_mass_discrimination(
         molecular_weight: float, exponent: float = 0.77897
     ) -> float:
-        return float((molecular_weight / 30.0) ** exponent)
+        return calc_mass_discrimination(molecular_weight, exponent)
 
     def calc_expansion_coefficients(
         self, kr_data: dict[float, float]
@@ -890,13 +918,7 @@ class MoleFractionCalculator:
         return self.expansion_coefficients
 
     def get_expansion_coefficient(self, temperature: float) -> float:
-        if temperature in self.expansion_coefficients:
-            return self.expansion_coefficients[temperature]
-        temps = sorted(self.expansion_coefficients.keys())
-        if len(temps) < 2:
-            return 1.0
-        coeffs = [self.expansion_coefficients[t] for t in temps]
-        return float(np.interp(temperature, temps, coeffs))
+        return get_expansion_coefficient(temperature, self.expansion_coefficients)
 
     def calc_parent_mole_fraction(
         self,
@@ -914,19 +936,13 @@ class MoleFractionCalculator:
         if T0 not in signal_data:
             return {}
 
-        X_T0 = self.parent_initial_mf
-        S_T0 = signal_data.get(T0, 0)
-        lambda_T0 = self.get_expansion_coefficient(T0)
-
-        if S_T0 == 0:
-            return {}
-
-        results: dict[float, float] = {}
-        for T, S_T in signal_data.items():
-            lambda_T = self.get_expansion_coefficient(T)
-            X_T = X_T0 * (S_T / S_T0) * (lambda_T0 / lambda_T)
-            results[T] = max(0.0, float(X_T))
-
+        results = calc_parent_mole_fraction(
+            signal_data,
+            reference_temperature=T0,
+            parent_initial_mf=self.parent_initial_mf,
+            expansion_coefficients=self.expansion_coefficients,
+            energy=energy,
+        )
         self.parent_mf_results = results
         return results
 
@@ -965,31 +981,12 @@ class MoleFractionCalculator:
         D_i = self.calc_mass_discrimination(species_mw, self.mass_disc_exponent)
         D_ref = self.calc_mass_discrimination(ref_mw, self.mass_disc_exponent)
 
-        T_M = self.reference_temperature
-        if T_M is None:
-            T_M = max(ref_signal_data.keys()) if ref_signal_data else None
-        if T_M is None:
-            return None
-
-        lambda_TM = self.get_expansion_coefficient(T_M)
-        results: dict[float, float] = {}
-        for T, S_i in signal_data.items():
-            S_ref_T = ref_signal_data.get(T)
-            if not S_ref_T:
-                continue
-            lambda_T = self.get_expansion_coefficient(T)
-            cross_section_ratio = sigma_ref / sigma_i if sigma_i > 0 and sigma_ref > 0 else 1.0
-            mass_disc_ratio = D_ref / D_i if D_i > 0 and D_ref > 0 else 1.0
-            X_i = (
-                ref_mf_at_tm
-                * (S_i / S_ref_T)
-                * cross_section_ratio
-                * mass_disc_ratio
-                * (lambda_TM / lambda_T)
-            )
-            results[T] = max(0.0, float(X_i))
-
-        return results
+        return _reference_mole_fractions(
+            signal_data, ref_signal_data,
+            ref_mf_at_tm=ref_mf_at_tm, reference_temperature=self.reference_temperature,
+            sigma_i=sigma_i, sigma_ref=sigma_ref, D_i=D_i, D_ref=D_ref,
+            expansion_coefficients=self.expansion_coefficients, energy=calc_energy, ref_energy=ref_energy,
+        ) or None
 
     def calc_product_mf_with_ref_signal(
         self,
@@ -1032,29 +1029,12 @@ class MoleFractionCalculator:
         sigma_i = self.get_cross_section_at_energy(species_obj, energy)
         sigma_A = self.get_cross_section_at_energy(ref_obj, energy)
 
-        if sigma_i == 0:
-            return {}
-
-        T_M = self.reference_temperature
-        if T_M is None:
-            T_M = max(ref_signal_data.keys())
-        S_A_TM = ref_signal_data.get(T_M, 0)
-        if S_A_TM == 0:
-            return {}
-        lambda_TM = self.get_expansion_coefficient(T_M)
-
-        results: dict[float, float] = {}
-        for T, S_i in signal_data.items():
-            lambda_T = self.get_expansion_coefficient(T)
-            X_i = (
-                ref_mf_at_tm
-                * (S_i / S_A_TM)
-                * (sigma_A / sigma_i)
-                * (D_A / D_i)
-                * (lambda_TM / lambda_T)
-            )
-            results[T] = max(0.0, float(X_i))
-        return results
+        return _reference_mole_fractions(
+            signal_data, ref_signal_data,
+            ref_mf_at_tm=ref_mf_at_tm, reference_temperature=self.reference_temperature,
+            sigma_i=sigma_i, sigma_ref=sigma_A, D_i=D_i, D_ref=D_A,
+            expansion_coefficients=self.expansion_coefficients, energy=energy, ref_energy=energy,
+        )
 
     def calibrate_species_mf(
         self, species_name: str, mf_data: dict[float, float]
@@ -1100,8 +1080,6 @@ class MoleFractionCalculator:
         ref_species_name: str | None = None,
     ) -> dict[float, float] | None:
         ie = species.get("ie", 0) or 0
-        species_name = species["species"]
-
         if calc_energy is None:
             usable_energies = [
                 energy for energy in (available_energies or []) if energy >= ie
@@ -1116,68 +1094,10 @@ class MoleFractionCalculator:
         if not signal_data:
             return None
 
-        species_obj = _get_species_from_database(
-            self.database, self.mz_index, species_name, mz
+        return self.calc_product_mf_from_signal(
+            mz, species, best_energy, signal_data, ref_mz, ref_mw, ref_energy,
+            ref_signal_data, ref_mf_at_tm, ref_species_name,
         )
-        species_list = self.get_species_by_mz(mz)
-        if species_obj is None and species_list:
-            species_obj = species_list[0]
-
-        ref_species_name = (
-            ref_species_name
-            or species.get("ref_species")
-            or species.get("ref_name")
-            or ""
-        )
-        ref_obj = None
-        if ref_species_name:
-            ref_obj = _get_species_from_database(
-                self.database, self.mz_index, str(ref_species_name), ref_mz
-            )
-        ref_species_list = self.get_species_by_mz(ref_mz)
-        if ref_obj is None and ref_species_list:
-            ref_obj = ref_species_list[0]
-
-        if species_obj is None or ref_obj is None:
-            return None
-
-        sigma_i = self.get_cross_section_at_energy(species_obj, best_energy)
-        sigma_A = self.get_cross_section_at_energy(ref_obj, ref_energy)
-
-        if sigma_i == 0 or sigma_A == 0:
-            return None
-
-        D_i = self.calc_mass_discrimination(
-            float(species.get("mw") or species.get("mz") or round(float(mz))),
-            self.mass_disc_exponent,
-        )
-        D_A = self.calc_mass_discrimination(ref_mw, self.mass_disc_exponent)
-
-        T_M = self.reference_temperature
-        if T_M is None:
-            T_M = max(ref_signal_data.keys()) if ref_signal_data else None
-        if T_M is None:
-            return None
-
-        S_A_TM = ref_signal_data.get(T_M, 0)
-        if S_A_TM == 0:
-            return None
-
-        lambda_TM = self.get_expansion_coefficient(T_M)
-
-        results: dict[float, float] = {}
-        for T, S_i in signal_data.items():
-            lambda_T = self.get_expansion_coefficient(T)
-            X_i = (
-                ref_mf_at_tm
-                * (S_i / S_A_TM)
-                * (sigma_A / sigma_i)
-                * (D_A / D_i)
-                * (lambda_TM / lambda_T)
-            )
-            results[T] = max(0.0, float(X_i))
-
-        return results
 
     def calc_multi_species_mf_auto(
         self,
@@ -1408,7 +1328,7 @@ class MoleFractionCalculator:
         sigma_i = self.get_cross_section_at_energy(species_obj, energy)
         sigma_A = self.get_cross_section_at_energy(ref_obj, ref_energy)
 
-        if sigma_i == 0 or sigma_A == 0:
+        if sigma_i <= 0 or sigma_A <= 0:
             return None
 
         D_i = self.calc_mass_discrimination(
@@ -1417,34 +1337,12 @@ class MoleFractionCalculator:
         )
         D_A = self.calc_mass_discrimination(ref_mw, self.mass_disc_exponent)
 
-        T_M = self.reference_temperature
-        if T_M is None:
-            T_M = max(ref_signal_data.keys()) if ref_signal_data else None
-        if T_M is None:
-            return None
-
-        S_A_TM = ref_signal_data.get(T_M, 0)
-        if S_A_TM == 0:
-            return None
-
-        lambda_TM = self.get_expansion_coefficient(T_M)
-
-        results: dict[float, float] = {}
-        for T, S_i in signal_data.items():
-            if S_i <= 0:
-                results[T] = 0.0
-                continue
-            lambda_T = self.get_expansion_coefficient(T)
-            X_i = (
-                ref_mf_at_tm
-                * (S_i / S_A_TM)
-                * (sigma_A / sigma_i)
-                * (D_A / D_i)
-                * (lambda_TM / lambda_T)
-            )
-            results[T] = max(0.0, float(X_i))
-
-        return results
+        return _reference_mole_fractions(
+            signal_data, ref_signal_data,
+            ref_mf_at_tm=ref_mf_at_tm, reference_temperature=self.reference_temperature,
+            sigma_i=sigma_i, sigma_ref=sigma_A, D_i=D_i, D_ref=D_A,
+            expansion_coefficients=self.expansion_coefficients, energy=energy, ref_energy=ref_energy,
+        ) or None
 
     def calc_auto_mole_fractions(
         self,
@@ -1489,7 +1387,7 @@ class MoleFractionCalculator:
 
         parent_mw = float(round(parent_mz))
         parent_signal = extract_signal_from_temperature_curves(
-            temperature_curves, parent_mz
+            temperature_curves, parent_mz, energy=parent_energy
         )
         reference_temperature = self.reference_temperature
         if reference_temperature not in parent_mf_results:
@@ -1539,10 +1437,10 @@ class MoleFractionCalculator:
                     )
                     continue
 
-                signal_data = extract_signal_from_temperature_curves(
-                    temperature_curves, mz
-                )
                 for energy in calc_energies:
+                    signal_data = extract_signal_from_temperature_curves(
+                        temperature_curves, mz, energy=energy
+                    )
                     mf = self.calc_product_mf_auto(
                         mz,
                         species,

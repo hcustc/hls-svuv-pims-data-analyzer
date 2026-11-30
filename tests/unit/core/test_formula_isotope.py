@@ -162,3 +162,28 @@ def _compound_html(nist_id: str, name: str, formula: str, ie: float) -> str:
     </table>
     </body></html>
     """
+
+
+def test_labeled_atoms_are_fixed_in_distribution_and_group_multipliers():
+    from bl03u_masstool.core.isotope import composition_monoisotopic_mass, composition_nominal_mass
+
+    formula = "([13C][2H]2)2.[18O]"
+    atoms = parse_formula(formula, preserve_isotopes=True)
+    assert atoms == {"[13C]": 2, "[2H]": 4, "[18O]": 1}
+    assert composition_nominal_mass(atoms) == 52
+    assert composition_monoisotopic_mass(atoms) == pytest.approx(formula_monoisotopic_mass(formula))
+    assert calculate_isotope_distribution(formula) == [{"mass": 52.0, "abundance": 1.0, "percent": 100.0}]
+
+    rows = calculate_isotope_distribution("[13C]H4", min_percent=0)
+    assert [row["mass"] for row in rows] == [17, 18, 19, 20, 21]
+    assert rows[0]["abundance"] == pytest.approx(0.999885**4)
+    mixed = calculate_isotope_distribution("C[13C]", min_percent=0)
+    assert [row["mass"] for row in mixed] == [25, 26]
+    assert [row["abundance"] for row in mixed] == pytest.approx([0.9893, 0.0107])
+
+
+def test_phosphorus_contributes_like_trivalent_nitrogen_to_dbe():
+    from bl03u_masstool.core.isotope import formula_double_bond_equivalent
+
+    assert formula_double_bond_equivalent(parse_formula("PH3")) == 0
+    assert formula_double_bond_equivalent(parse_formula("CH3P")) == 1

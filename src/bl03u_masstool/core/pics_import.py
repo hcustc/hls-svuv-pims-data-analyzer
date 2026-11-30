@@ -64,11 +64,12 @@ def _find_column(columns, aliases: List[str]) -> Optional[str]:
 
 def _parse_energy_column(value: object) -> Optional[float]:
     """Return float eV if *value* is a numeric string (with optional 'eV')."""
-    text = str(value).strip().lower().replace("ev", "").strip()
+    text = str(value).strip().lower().removesuffix("ev").strip()
     try:
-        return float(text)
+        energy = float(text)
     except ValueError:
         return None
+    return energy if math.isfinite(energy) else None
 
 
 # ---------------------------------------------------------------------------
@@ -119,8 +120,8 @@ def _records_from_long_table(df: pd.DataFrame) -> List[Dict[str, Any]]:
     working["energy"]       = pd.to_numeric(working["energy"],       errors="coerce")
     working["cross_section"]= pd.to_numeric(working["cross_section"],errors="coerce")
     working["ie"]           = pd.to_numeric(working["ie"],           errors="coerce")
-    working["species"]      = working["species"].astype(str).str.strip()
-    working = working.dropna(subset=["mz", "energy", "cross_section"])
+    working = working.dropna(subset=["mz", "energy", "cross_section", "species"])
+    working["species"] = working["species"].astype(str).str.strip()
     working = working[working["species"] != ""]
 
     records: List[Dict[str, Any]] = []
@@ -164,7 +165,7 @@ def _records_from_wide_table(df: pd.DataFrame) -> List[Dict[str, Any]]:
         return []
 
     records: List[Dict[str, Any]] = []
-    for _, row in df.iterrows():
+    for _, row in df[df[name_col].notna()].iterrows():
         try:
             mz = int(round(float(row[mz_col])))
         except Exception:
@@ -287,7 +288,7 @@ def write_pics_records(
     dict with keys: mode, inserted_species, replaced_species, inserted_points.
     """
     if mode not in {"upsert", "append", "overwrite_all"}:
-        mode = "upsert"
+        raise ValueError(f"Invalid PICS write mode: {mode!r}")
     if mode == "overwrite_all" and not confirm_overwrite:
         raise ValueError("overwrite_all 模式需要 confirm_overwrite=True 才能执行")
 

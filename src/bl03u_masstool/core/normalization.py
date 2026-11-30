@@ -9,7 +9,7 @@ import numpy as np
 import yaml
 
 from .config import project_path, writable_project_path
-from .spectrum_io import FLOAT_RE, extract_first_number
+from .spectrum_io import FLOAT_RE
 
 
 DEFAULT_NORMALIZATION_CONFIG = Path("config/normalization.yaml")
@@ -76,22 +76,28 @@ def extract_acquisition_time_s(
     }
     for line in metadata_lines:
         text = str(line).strip()
-        separator = ":" if ":" in text else "=" if "=" in text else None
-        if separator is None:
+        fields = re.split(r"[:=]", text, maxsplit=1)
+        if len(fields) != 2:
             continue
-        key, raw_value = text.split(separator, 1)
+        key, raw_value = fields
         compact_key = key.replace(" ", "").lower()
         if compact_key not in keys:
             continue
-        value = extract_first_number(raw_value)
-        if value is None or not np.isfinite(value) or value <= 0:
+        match = re.fullmatch(
+            rf"({FLOAT_RE.pattern})\s*(s|secs?|seconds?|ms|min)?",
+            raw_value.strip(), re.IGNORECASE,
+        )
+        if match is None:
             return None
-        compact_value = raw_value.replace(" ", "").lower()
-        if "ms" in compact_value:
-            return float(value) / 1000.0
-        if "min" in compact_value:
-            return float(value) * 60.0
-        return float(value)
+        value = float(match.group(1))
+        if not np.isfinite(value) or value <= 0:
+            return None
+        unit = (match.group(2) or "s").lower()
+        if unit == "ms":
+            return value / 1000.0
+        if unit == "min":
+            return value * 60.0
+        return value
     if fallback is None:
         return None
     fallback_value = float(fallback)

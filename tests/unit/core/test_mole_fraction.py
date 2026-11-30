@@ -199,10 +199,30 @@ class TestCalcIsomericSeparation:
             {"name": "B", "sigma_low": 10.0, "sigma_high": 10.0},
         ]
         result = calc_isomeric_separation(signal_low, signal_high, species_list)
-        assert "A" in result
-        assert "B" in result
-        assert 100.0 in result["A"]
-        assert 100.0 in result["B"]
+        assert result == {"A": {100.0: 100.0}, "B": {100.0: 50.0}}
+
+    def test_high_ie_species_share_only_the_residual(self):
+        species = [
+            {"name": "A", "sigma_low": 2, "sigma_high": 4},
+            {"name": "B", "sigma_low": 1, "sigma_high": 2},
+            {"name": "C", "sigma_high": 1},
+            {"name": "D", "sigma_low": -1, "sigma_high": 3},
+        ]
+        result = calc_isomeric_separation({400: 30, 500: 90}, {400: 100, 500: 90}, species)
+        assert result == {
+            "A": {400: 40, 500: 60}, "B": {400: 20, 500: 30},
+            "C": {400: 10, 500: 0}, "D": {400: 30, 500: 0},
+        }
+
+    def test_no_low_energy_cross_sections(self):
+        species = [{"name": "A"}, {"name": "B", "sigma_high": 2}, {"name": "C", "sigma_high": 3}]
+        assert calc_isomeric_separation({400: 30}, {400: 100}, species) == {
+            "A": {400: 0}, "B": {400: 40}, "C": {400: 60},
+        }
+        assert calc_isomeric_separation({400: 30}, {400: 100}, [{"name": "A"}, {"name": "B"}]) == {
+            "A": {400: 50}, "B": {400: 50},
+        }
+        assert calc_isomeric_separation({400: 30}, {400: 100}, []) == {}
 
     def test_no_common_temps(self):
         signal_low = {100.0: 100.0}
@@ -411,3 +431,113 @@ def test_separate_coexisting_species_signals_uses_energy_resolved_subtraction():
     assert list(separated["o-Chlorophenol"].values()) == pytest.approx(
         (chlorophenol_90 * (4.5 / 1.5)).tolist()
     )
+
+
+@pytest.fixture
+def reference_calculator():
+    calculator = MoleFractionCalculator()
+    calculator.parent_mz = 30
+    calculator.mass_disc_exponent = 0
+    calculator.expansion_coefficients = {400: 1.0, 500: 2.0}
+    calculator.database = [
+        {"mz": 18, "species": "Water", "energies": [11, 12], "cross_sections": [2, 2]},
+        {"mz": 30, "species": "NO", "energies": [11, 12], "cross_sections": [4, 4]},
+    ]
+    calculator.mz_index = {18: [0], 30: [1]}
+    return calculator
+
+
+def test_auto_mole_fractions_use_separate_parent_and_product_energy_signals(reference_calculator):
+    def curve(area):
+        return {"temperatures": [400], "areas": [area]}
+
+    results, warnings = reference_calculator.calc_auto_mole_fractions(
+        [{"mz": 18, "species": "Water", "ie": 10}],
+        {11: {18: curve(5), 30: curve(999)}, 12: {18: curve(15), 30: curve(100)}},
+        parent_mf_results={400: 0.1}, available_energies=[11, 12], parent_energy=12,
+    )
+    assert warnings == []
+    assert results[(18, "Water", 11)] == pytest.approx({400: 0.01})
+    assert results[(18, "Water", 12)] == pytest.approx({400: 0.03})
+
+
+def test_reference_mole_fractions_use_calibration_temperature_once(reference_calculator):
+    calc = reference_calculator
+    calc.reference_temperature = 400
+    # Both signals double solely due to expansion. The inferred mole fraction is constant.
+    signal = {400: 10, 500: 20}
+    ref_signal = {400: 100, 500: 200}
+    expected = {400: 0.02, 500: 0.02}
+    assert calc.calc_parent_mf_by_reference(
+        signal, 18, "Water", 30, "NO", ref_signal, 0.1, 12, 12,
+    ) == pytest.approx(expected)
+    assert calc.calc_product_mf_with_ref_signal(
+        18, 18, "Water", signal, 30, 30, "NO", ref_signal, 0.1, 12,
+    ) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("species_index", [0, 1])
+@pytest.mark.parametrize("invalid", [0, -1])
+def test_reference_mole_fraction_skips_unusable_cross_sections(reference_calculator, species_index, invalid):
+    reference_calculator.database[species_index]["cross_sections"] = [invalid, invalid]
+    assert reference_calculator.calc_parent_mf_by_reference(
+        {400: 10}, 18, "Water", 30, "NO", {400: 100}, 0.1, 12, 12,
+    ) is None
+
+
+@pytest.mark.parametrize("missing", [None, {}])
+def test_product_mole_fraction_requires_reference_signal(reference_calculator, missing):
+    calc = reference_calculator
+    assert calc_product_mole_fraction(
+        {400: 10}, species_mw=18, species_mz=18, species_name="Water",
+        ref_mw=30, ref_mz=30, ref_species_name="NO", ref_mf_at_tm=0.1,
+        energy=12, ref_signal_data=missing, database=calc.database, mz_index=calc.mz_index,
+    ) == {}
+    assert calc.calc_product_mf_with_ref_signal(
+        18, 18, "Water", {400: 10}, 30, 30, "NO", missing, 0.1, 12,
+    ) == {}
+
+
+@pytest.mark.parametrize("invalid", [0, -1])
+def test_invalid_mass_and_expansion_denominators(reference_calculator, invalid):
+    with pytest.raises(ValueError, match="molecular_weight"):
+        calc_mass_discrimination(invalid)
+    calc = reference_calculator
+    calc.reference_temperature = 400
+    calc.expansion_coefficients = {12: {400: 1.0, 450: 2.0, 500: invalid}}
+    assert calc.get_expansion_coefficient(425) == pytest.approx(1.5)
+    assert calc.calc_parent_mole_fraction({400: 10, 500: 20}) == {400: calc.parent_initial_mf}
+    assert calc.calc_parent_mf_by_reference(
+        {400: 10, 500: 20}, 18, "Water", 30, "NO", {400: 100}, 0.1, 12, 12,
+    ) == pytest.approx({400: 0.02})
+
+
+def test_compute_all_prefers_explicit_factors_at_requested_energy():
+    df = pd.DataFrame([
+        {"mz": 30, "temperature": temp, "area": signal, "photon_energy": energy}
+        for energy, signals in [(11, (300, 900)), (12, (100, 100))]
+        for temp, signal in zip((400, 500), signals)
+    ])
+    settings = MoleFractionSettings(
+        parent_mz=30, parent_initial_mf=0.1, photon_energy=12,
+        expansion_factors={11: {400: 1, 500: 3}, 12: {400: 1, 500: 2}},
+        kr_data={400: 1, 500: 10},
+    )
+    result = compute_all_mole_fractions(df, settings=settings)
+    assert result["parent_mz30"].tolist() == pytest.approx([0.1, 0.05])
+
+
+def test_cross_section_database_keeps_sparse_energy_column_positions(tmp_path):
+    path = tmp_path / "pics.csv"
+    path.write_text("18,,H2O,,10,Energy(eV),11,,note,12\n,,Water,,,,3,90,99,5\n", encoding="utf-8")
+    calc = MoleFractionCalculator()
+    assert calc.load_species_database(path) == 1
+    assert calc.database[0]["energies"].tolist() == [11, 12]
+    assert calc.database[0]["cross_sections"].tolist() == [3, 5]
+
+
+def test_reference_mole_fraction_skips_underflowed_mass_discrimination(reference_calculator):
+    reference_calculator.mass_disc_exponent = 2000
+    assert reference_calculator.calc_parent_mf_by_reference(
+        {400: 10}, 18, "Water", 30, "NO", {400: 100}, 0.1, 12, 12,
+    ) is None

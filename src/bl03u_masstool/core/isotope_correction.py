@@ -225,13 +225,18 @@ def prepare_curve_matrix(
             zip(data["left_bound"].tolist(), data["right_bound"].tolist())
         )
         track_column = "__peak_geometry__"
-    working = pd.DataFrame(
-        working_data
-    ).dropna()
+    working = pd.DataFrame(working_data).dropna()
+    working = working.loc[np.isfinite(working[["_axis", "_mz", "_intensity"]]).all(axis=1)].copy()
     if working.empty:
         raise ValueError("所选坐标、质量和信号列没有有效数值")
 
     working["_nominal_mz"] = np.rint(working["_mz"]).astype(int)
+    if mz_min is not None:
+        working = working[working["_nominal_mz"] >= int(mz_min)]
+    if mz_max is not None:
+        working = working[working["_nominal_mz"] <= int(mz_max)]
+    if working.empty:
+        raise ValueError("所选质量范围内没有数据")
     selection = {
         int(round(float(key))): value
         for key, value in dict(peak_track_selection or {}).items()
@@ -263,13 +268,6 @@ def prepare_curve_matrix(
             working = working.loc[keep]
             if working.empty:
                 raise ValueError("所选 peak_track 没有可用数据")
-    if mz_min is not None:
-        working = working[working["_nominal_mz"] >= int(mz_min)]
-    if mz_max is not None:
-        working = working[working["_nominal_mz"] <= int(mz_max)]
-    if working.empty:
-        raise ValueError("所选质量范围内没有数据")
-
     matrix = working.pivot_table(
         index="_axis",
         columns="_nominal_mz",

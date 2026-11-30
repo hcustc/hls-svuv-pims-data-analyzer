@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 import logging
@@ -370,10 +371,14 @@ def _subtract_optional_background(
         replicate_mode=replicate_mode,
     )
     if blank_values:
-        result = result - _aggregate_spectrum_stack(
+        blank = _aggregate_spectrum_stack(
             blank_values,
             replicate_mode=replicate_mode,
         )
+        # Exposure-normalized sums already contain one pooled rate per stack.
+        if replicate_mode == "sum":
+            blank *= len(sample_values) / len(blank_values)
+        result = result - blank
     return np.asarray(result, dtype=float)
 
 
@@ -604,7 +609,8 @@ def _group_spectra_by_energy(
             if raw_blank_stack
             else np.zeros(min_len, dtype=float)
         )
-        raw_y_value = raw_sample_y_value - raw_blank_y_value
+        blank_scale = len(items) / len(blank_items) if replicate_mode == "sum" and blank_items else 1.0
+        raw_y_value = raw_sample_y_value - blank_scale * raw_blank_y_value
         count_rate_y_value = (
             _subtract_optional_background(
                 count_rate_stack,
@@ -790,6 +796,10 @@ def _poisson_peak_window_snr(group: dict, peak) -> float:
         list(group.get("_raw_blank_values", [])),
         list(group.get("_blank_analysis_denominators", [])),
     )
+    if replicate_mode == "sum" and not normalization_applied and group.get("_raw_blank_values"):
+        scale = len(group["_raw_sample_values"]) / len(group["_raw_blank_values"])
+        blank_signal *= scale
+        blank_variance *= scale**2
     variance = sample_variance + blank_variance
     if not np.isfinite(variance) or variance <= 0:
         return float("nan")
@@ -1584,6 +1594,22 @@ def has_fittable_pics_curve(
     )
 
 
+def _candidate_ids(candidates: list[dict]) -> list[int]:
+    """Assign positional IDs before filtering, avoiding collisions with explicit IDs."""
+    explicit = {int(item["id"]) for item in candidates if "id" in item}
+    spare = max(explicit | {len(candidates)}) + 1
+    ids = []
+    for position, item in enumerate(candidates, start=1):
+        if "id" in item:
+            ids.append(int(item["id"]))
+        elif position in explicit:
+            ids.append(spare)
+            spare += 1
+        else:
+            ids.append(position)
+    return ids
+
+
 def fit_species_combination_with_curve(
     species_list: list[dict],
     experimental_energies,
@@ -1604,8 +1630,8 @@ def fit_species_combination_with_curve(
     intensities = intensities[valid]
     coefficient_mode = coefficient_mode if coefficient_mode in {"fit", "manual", "locked_fit"} else "fit"
     fittable_species = [
-        species
-        for species in species_list
+        (species_id, species)
+        for species_id, species in zip(_candidate_ids(species_list), species_list)
         if has_fittable_pics_curve(species, energies)
     ]
     empty_model = {
@@ -1626,7 +1652,7 @@ def fit_species_combination_with_curve(
     active_species: list[dict] = []
     active_species_ids: list[int] = []
     design_columns: list[np.ndarray] = []
-    for species in fittable_species:
+    for species_id, species in fittable_species:
         pic_energies = np.asarray(species["energies"], dtype=float)
         pic_sections = np.asarray(species["cross_sections"], dtype=float)
         pic_count = min(pic_energies.size, pic_sections.size)
@@ -1644,7 +1670,7 @@ def fit_species_combination_with_curve(
         basis = np.nan_to_num(basis, nan=0.0, posinf=0.0, neginf=0.0)
         if np.any(basis > 0):
             active_species.append(species)
-            active_species_ids.append(int(species.get("id", len(active_species_ids) + 1)))
+            active_species_ids.append(species_id)
             design_columns.append(basis)
     if not design_columns:
         return empty_model
@@ -1788,8 +1814,8 @@ def identify_species_for_mz_with_curve(
     locked_names = {name for name in (locked_species or []) if name}
     if locked_names:
         locked_ids = [
-            int(item.get("id", index + 1))
-            for index, item in enumerate(candidates)
+            species_id
+            for species_id, item in zip(_candidate_ids(candidates), candidates)
             if item.get("species") in locked_names
         ]
         return fit_species_combination_with_curve(
@@ -2204,10 +2230,13 @@ def merge_pie_segments(
                 }
             )
     else:
-        for position, segment in enumerate(ordered_segments):
+        pending = deque(ordered_segments)
+        deferred = 0
+        while pending:
+            segment = pending.popleft()
             seg_df = segment["df"].copy()
             segment_idx = int(segment["segment_idx"])
-            if position == 0:
+            if not scaled_segments:
                 diagnostic = {
                     "valid": True,
                     "factor": 1.0,
@@ -2223,7 +2252,7 @@ def merge_pie_segments(
             else:
                 candidates: list[tuple[dict[str, object], int]] = []
                 failed: list[dict[str, object]] = []
-                for reference_position, reference_df in enumerate(scaled_segments):
+                for reference_df in scaled_segments:
                     candidate = _shared_scale_from_overlap(
                         reference_df,
                         seg_df,
@@ -2231,15 +2260,19 @@ def merge_pie_segments(
                         min_channels=min_scale_channels,
                         min_snr=min_scale_snr,
                     )
-                    reference_segment = int(
-                        ordered_segments[reference_position]["segment_idx"]
-                    )
+                    reference_segment = int(reference_df["source_segment"].iat[0])
                     candidate["reference_segment"] = reference_segment
                     if bool(candidate.get("valid")):
                         candidates.append((candidate, reference_segment))
                     else:
                         failed.append(candidate)
                 if not candidates:
+                    # A later segment can bridge the gap to the anchor. Stop
+                    # only after a full pass cannot reach another segment.
+                    if merge_method == "first_segment_dominant" and deferred < len(pending):
+                        pending.append(segment)
+                        deferred += 1
+                        continue
                     best_failed = max(
                         failed,
                         key=lambda item: (
@@ -2269,6 +2302,7 @@ def merge_pie_segments(
                         "reference_segment": reference_segment,
                     }
                 )
+            deferred = 0
             scale_factor = float(diagnostic["factor"])
             seg_df["merged_intensity"] = (
                 pd.to_numeric(seg_df["normalized_intensity"], errors="coerce")

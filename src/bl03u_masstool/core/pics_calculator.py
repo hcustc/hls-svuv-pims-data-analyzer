@@ -65,6 +65,8 @@ class PICSInputData:
 
 
 def calc_mass_discrimination(molecular_weight: float, exponent: float = 0.77897) -> float:
+    if not np.isfinite(molecular_weight) or molecular_weight <= 0:
+        raise ValueError("molecular_weight must be positive and finite")
     return float((molecular_weight / 30.0) ** exponent)
 
 
@@ -99,8 +101,7 @@ def extract_peak_height_at_mz(
 
     local_indices = np.flatnonzero(np.abs(mz_array - target) <= half_window)
     if local_indices.size == 0:
-        nearest = int(np.argmin(np.abs(mz_array - target)))
-        return float(max(0.0, intensity_array[nearest]))
+        return 0.0
 
     local_apices: list[int] = []
     for index in local_indices:
@@ -156,7 +157,7 @@ def calc_pics_single_energy(
     D_new = calc_mass_discrimination(float(new_species_mz), mass_disc_exponent)
     D_no = calc_mass_discrimination(float(no_mz), mass_disc_exponent)
     
-    if D_new == 0:
+    if D_new <= 0 or D_no <= 0:
         return 0.0
     
     sigma_new = no_cross_section * \
@@ -200,7 +201,7 @@ def calc_pics_with_temperature(
                 D_new = calc_mass_discrimination(float(input_data.new_species_mz), input_data.mass_disc_exponent)
                 D_no = calc_mass_discrimination(float(input_data.no_mz), input_data.mass_disc_exponent)
                 
-                if D_new == 0 or lambda_new == 0:
+                if D_new <= 0 or D_no <= 0 or lambda_new <= 0:
                     continue
                 
                 sigma_new = input_data.no_cross_section * \
@@ -230,7 +231,7 @@ def calc_pics_with_temperature(
             D_new = calc_mass_discrimination(float(input_data.new_species_mz), input_data.mass_disc_exponent)
             D_no = calc_mass_discrimination(float(input_data.no_mz), input_data.mass_disc_exponent)
             
-            if D_new == 0 or lambda_new == 0:
+            if D_new <= 0 or D_no <= 0 or lambda_new <= 0:
                 continue
             
             sigma_new = input_data.no_cross_section * \
@@ -283,7 +284,7 @@ def calc_pics_multi_energy(
             D_new = calc_mass_discrimination(float(input_data.new_species_mz), input_data.mass_disc_exponent)
             D_no = calc_mass_discrimination(float(input_data.no_mz), input_data.mass_disc_exponent)
             
-            if D_new == 0 or lambda_new == 0:
+            if D_new <= 0 or D_no <= 0 or lambda_new <= 0:
                 continue
             
             sigma_new = input_data.no_cross_section * \

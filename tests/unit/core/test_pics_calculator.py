@@ -168,3 +168,27 @@ def test_pics_calculator_class_uses_core_calculation():
     )
     assert calculator.calculate()[100.0].cross_section == pytest.approx(5.0)
     assert calculator.get_average_cross_section() == pytest.approx(5.0)
+
+
+def test_empty_peak_window_returns_zero():
+    assert extract_peak_height_at_mz([13.0, 13.05], [50, 80], 12.0) == 0.0
+
+
+@pytest.mark.parametrize("invalid", [0, -1])
+def test_pics_rejects_invalid_mass_and_skips_invalid_expansion(invalid):
+    with pytest.raises(ValueError, match="molecular_weight"):
+        calc_pics_single_energy(10, 20, 0.5, 0.25, invalid)
+
+    data = PICSInputData(
+        new_species_mz=30, new_species_mf=0.5, no_mf=0.25,
+        new_species_signal={400: 10}, no_signal={400: 20}, expansion_coefficients={400: invalid},
+    )
+    assert calc_pics_with_temperature(data) == {}
+    data.new_species_signal = {12: {400: 10}}
+    data.no_signal = {12: {400: 20}}
+    assert calc_pics_with_temperature(data) == {}
+    assert calc_pics_multi_energy(data.new_species_signal, data.no_signal, data) == {}
+
+
+def test_underflowed_mass_discrimination_does_not_divide_by_zero():
+    assert calc_pics_single_energy(10, 20, 0.5, 0.25, 18, mass_disc_exponent=2000) == 0

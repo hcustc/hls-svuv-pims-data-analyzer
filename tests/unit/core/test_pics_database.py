@@ -257,3 +257,23 @@ def test_pics_fit_supports_manual_and_locked_coefficients():
     assert locked["coefficient_mode"] == "locked_fit"
     assert locked["locked_species_ids"] == [1]
     assert [round(value, 6) for value in locked["fitted"]] == [2.0, 5.0, 6.0]
+
+
+@pytest.mark.parametrize("table", [
+    "mz,name,energy_ev,cross_section\n18,water,11,5\n18,water,12,8\n18,,11,7\n18,,12,9\n",
+    "mz,name,11,12,nan,inf,-inf\n18,water,5,8,90,91,92\n18,,7,9,90,91,92\n",
+])
+def test_pics_import_skips_missing_names_and_nonfinite_energy_headers(table):
+    from bl03u_masstool.core.pics_import import parse_pics_upload
+
+    records = parse_pics_upload(table.encode(), "pics.csv")
+    assert records == [{"species": "water", "mz": 18, "ie": None, "energies": [11, 12], "cross_sections": [5, 8]}]
+
+
+def test_pics_writer_rejects_unknown_mode_before_opening_database(tmp_path):
+    from bl03u_masstool.core.pics_import import write_pics_records
+
+    path = tmp_path / "unused.sqlite"
+    with pytest.raises(ValueError, match="mode"):
+        write_pics_records([], path, mode="replace")
+    assert not path.exists()
